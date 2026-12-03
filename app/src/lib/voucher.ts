@@ -9,11 +9,14 @@ import {
 } from './stellar';
 import { base64urlEncode, base64urlDecode, generateNonce, generateRequestId } from './qr';
 
+export const MERCHANT_EXPOSURE_LIMIT = 500_000_000n; // S/ 50 per customer and merchant.
+
 export interface QRAPayload {
   merchantPubKey: Uint8Array;
   merchantAddress: string;
   amount: bigint;
   requestId: Uint8Array;
+  maxOfflineExposure?: bigint;
 }
 
 export interface QRBPayload {
@@ -65,23 +68,43 @@ export function encodeQRA(merchantAddress: string, amount: bigint, requestId?: U
   return `SSC1.${base64urlEncode(payload)}`;
 }
 
+// SSC2 authenticates the original charge fields and the merchant's exposure limit.
+export function encodeSignedQRA(merchant: Keypair, amount: bigint): string {
+  const original = base64urlDecode(encodeQRA(merchant.publicKey(), amount).slice(5));
+  const body = new Uint8Array(56);
+  body.set(original);
+  writeBigInt64BE(body, 48, MERCHANT_EXPOSURE_LIMIT);
+  const message = new TextEncoder().encode(`SSC2.${base64urlEncode(body)}`);
+  const signed = new Uint8Array(120);
+  signed.set(body);
+  signed.set(signMessage(merchant, message), 56);
+  return `SSC2.${base64urlEncode(signed)}`;
+}
+
 export function decodeQRA(qrString: string): QRAPayload | null {
   const trimmed = qrString.trim();
-  if (!trimmed.startsWith('SSC1.')) return null;
+  const signed = trimmed.startsWith('SSC2.');
+  if (!signed && !trimmed.startsWith('SSC1.')) return null;
   try {
     const raw = base64urlDecode(trimmed.slice(5));
-    if (raw.length < 48) return null;
+    if (raw.length !== (signed ? 120 : 48)) return null;
 
     const merchantPubKey = raw.slice(0, 32);
     const merchantAddress = publicKeyToStrKey(merchantPubKey);
     const amount = readBigInt64BE(raw, 32);
     const requestId = raw.slice(40, 48);
+    const maxOfflineExposure = signed ? readBigInt64BE(raw, 48) : undefined;
+    if (signed) {
+      const message = new TextEncoder().encode(`SSC2.${base64urlEncode(raw.slice(0, 56))}`);
+      if (!maxOfflineExposure || !verifySignature(merchantPubKey, message, raw.slice(56))) return null;
+    }
 
     return {
       merchantPubKey,
       merchantAddress,
       amount,
       requestId,
+      maxOfflineExposure,
     };
   } catch {
     return null;
@@ -194,13 +217,14 @@ export function validateVoucherVaultExpiry(
 export function evaluateClientExposure(
   signerAddress: string,
   newVoucherAmount: bigint,
-  existingQueue: Array<{ signer: string; amount: string; status: string }>,
+  existingQueue: Array<{ signer: string; amount: string; status: string; expiry?: string }>,
   cachedVault?: { balance: string; expiresAt: number } | null,
   isLiveFetch = false,
   nowSeconds = Math.floor(Date.now() / 1000)
 ): { priorPendingStroops: bigint; projectedTotalStroops: bigint; exceedingWarning?: string } {
   const priorPendingStroops = existingQueue
-    .filter((v) => v.signer === signerAddress && v.status === 'pendiente')
+    .filter((v) => v.signer === signerAddress && v.status === 'pendiente' &&
+      (v.expiry === undefined || BigInt(v.expiry) > BigInt(nowSeconds)))
     .reduce((acc, v) => acc + BigInt(v.amount), 0n);
   const projectedTotalStroops = priorPendingStroops + newVoucherAmount;
 
@@ -269,11 +293,7 @@ export function verifyVoucherLocally(
     };
   }
 
-  const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
-  if (nowSeconds > payload.expiry) {
-    return { valid: false, error: 'El vale está vencido' };
-  }
-
+  // SSV1 signs expiry but has no issuedAt. Only the ledger establishes current validity.
   const vaultExpiryCheck = validateVoucherVaultExpiry(payload.expiry, vaultExpiresAt);
   if (!vaultExpiryCheck.valid) {
     return vaultExpiryCheck;

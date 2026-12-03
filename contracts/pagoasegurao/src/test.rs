@@ -113,6 +113,47 @@ fn test_happy_path_open_and_redeem() {
     assert_eq!(tc.token_client.balance(&tc.merchant), voucher_amount);
 }
 
+#[test]
+fn test_distinct_merchants_redeem_in_reverse_order() {
+    let tc = setup();
+    let second_merchant = Address::generate(&tc.env);
+    let expiry = tc.env.ledger().timestamp() + 3600;
+    tc.client.open_vault(
+        &tc.owner,
+        &tc.signer_pub,
+        &100_000_000,
+        &expiry,
+        &60_000_000,
+    );
+
+    let first = Voucher {
+        signer: tc.signer_pub.clone(),
+        merchant: tc.merchant.clone(),
+        amount: 40_000_000,
+        nonce: 1,
+        expiry,
+    };
+    let second = Voucher {
+        signer: tc.signer_pub.clone(),
+        merchant: second_merchant.clone(),
+        amount: 60_000_000,
+        nonce: 2,
+        expiry,
+    };
+    let first_sig = sign_voucher(&tc.env, &tc.contract_id, &first, &tc.signer_key);
+    let second_sig = sign_voucher(&tc.env, &tc.contract_id, &second, &tc.signer_key);
+
+    tc.client.redeem(&second, &second_sig);
+    assert!(!tc.client.is_redeemed(&tc.signer_pub, &first.nonce));
+    tc.client.redeem(&first, &first_sig);
+
+    assert!(tc.client.is_redeemed(&tc.signer_pub, &first.nonce));
+    assert!(tc.client.is_redeemed(&tc.signer_pub, &second.nonce));
+    assert_eq!(tc.token_client.balance(&tc.merchant), first.amount);
+    assert_eq!(tc.token_client.balance(&second_merchant), second.amount);
+    assert_eq!(tc.client.get_vault(&tc.signer_pub).unwrap().balance, 0);
+}
+
 // 2. Double redeem fails
 #[test]
 fn test_double_redeem_fails() {

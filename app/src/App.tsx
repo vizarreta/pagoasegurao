@@ -52,7 +52,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className={`connection-pill ${online ? 'online' : 'offline'}`}>
+        <div role="status" aria-live="polite" className={`connection-pill ${online ? 'online' : 'offline'}`}>
           {online ? (
             <>
               <span className="pulse-dot"></span>
@@ -67,28 +67,30 @@ export default function App() {
       </header>
 
       {/* Role Navigation Tabs */}
-      <nav className="role-nav">
+      <nav className="role-nav" aria-label="Elegir rol">
         <button
           className={`nav-btn ${mode === 'cliente' ? 'active' : ''}`}
+          aria-pressed={mode === 'cliente'}
           onClick={() => handleSelectMode('cliente')}
         >
           <User size={18} />
-          <span>Cliente (Pagar)</span>
+          <span>Pagar</span>
         </button>
 
         <button
           className={`nav-btn ${mode === 'comercio' ? 'active' : ''}`}
+          aria-pressed={mode === 'comercio'}
           onClick={() => handleSelectMode('comercio')}
         >
           <Store size={18} />
-          <span>Comercio (Cobrar)</span>
+          <span>Cobrar</span>
         </button>
       </nav>
 
       {/* Main View */}
       <main className="app-main">
-        <Suspense fallback={<div className="card text-center subtext">Cargando...</div>}>
-          {mode === 'cliente' ? <ClienteScreen /> : <ComercioScreen />}
+        <Suspense fallback={<div className="card text-center subtext" role="status" aria-live="polite">Cargando…</div>}>
+          {mode === 'cliente' ? <ClienteScreen /> : <ComercioScreen online={online} />}
         </Suspense>
       </main>
 

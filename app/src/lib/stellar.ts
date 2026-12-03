@@ -413,3 +413,8 @@ export async function checkVoucherRedeemedOnChain(
     return null;
   }
 }
+
+export async function lookupSubmission(hash: string) {
+  const server = new rpc.Server(TESTNET_CONFIG.rpcUrl);
+  return (await server.getTransaction(hash)).status;
+}

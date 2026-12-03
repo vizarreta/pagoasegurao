@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
+import { FlowDialog } from './FlowDialog';
 import { Camera, Clipboard, X } from 'lucide-react';
 
 interface QRScannerProps {
   onScan: (decodedText: string) => void;
   onClose: () => void;
+  trigger: HTMLElement | null;
   title?: string;
   expectedPrefix?: string;
 }
@@ -12,97 +14,69 @@ interface QRScannerProps {
 export const QRScanner: React.FC<QRScannerProps> = ({
   onScan,
   onClose,
+  trigger,
   title = 'Escanear Código QR',
   expectedPrefix,
 }) => {
   const [manualCode, setManualCode] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const scannerRef = useRef<Html5Qrcode | null>(null);
   const scannerContainerId = 'qr-camera-stream';
+  const wrongCode = expectedPrefix === 'SSV1.'
+    ? 'Espera a que el cliente confirme el monto y te muestre su vale.'
+    : 'Pide al comercio que muestre su QR de cobro.';
+  const onScanRef = useRef(onScan);
+  onScanRef.current = onScan;
+  const consumed = useRef(false);
+
+  function accept(raw: string) {
+    const code = raw.trim();
+    if (!code || (expectedPrefix && !code.startsWith(expectedPrefix))) {
+      setError(wrongCode);
+      return;
+    }
+    if (consumed.current) return;
+    consumed.current = true;
+    onScanRef.current(code);
+  }
 
   useEffect(() => {
-    let html5QrCode: Html5Qrcode | null = null;
-
-    async function startScanner() {
-      try {
-        html5QrCode = new Html5Qrcode(scannerContainerId);
-        scannerRef.current = html5QrCode;
-
-        await html5QrCode.start(
-          { facingMode: 'environment' },
-          {
-            fps: 10,
-            qrbox: (viewfinderWidth, viewfinderHeight) => {
-              const edge = Math.max(180, Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.72));
-              return { width: edge, height: edge };
-            },
-          },
-          (decodedText) => {
-            if (expectedPrefix && !decodedText.startsWith(expectedPrefix)) {
-              setError(`Código no esperado. Debe iniciar con ${expectedPrefix}`);
-              return;
-            }
-            stopScanner();
-            onScan(decodedText);
-          },
-          () => {
-            // ignore frame parse failures
-          }
-        );
-      } catch (err: any) {
-        console.warn('Camera start error:', err);
-        setError('No se pudo acceder a la cámara. Puedes pegar el código abajo.');
-      }
-    }
-
-    startScanner();
-
-    return () => {
-      stopScanner();
+    let active = true;
+    let scanner: Html5Qrcode | undefined;
+    const start = async () => {
+      if (!active) return;
+      scanner = new Html5Qrcode(scannerContainerId);
+      await scanner.start({ facingMode: 'environment' }, { fps: 10 },
+        code => { if (active) accept(code); }, () => {});
     };
-  }, []);
-
-  const stopScanner = () => {
-    if (scannerRef.current) {
-      if (scannerRef.current.isScanning) {
-        scannerRef.current.stop().catch(() => {}).finally(() => {
-          try {
-            scannerRef.current?.clear();
-          } catch {}
-          scannerRef.current = null;
-        });
-      }
-    }
-  };
+    // Defer startup so StrictMode cleanup can cancel before requesting the camera.
+    const started = Promise.resolve().then(start).catch(() => {
+      if (active) setError('No se pudo abrir la cámara. Permite su uso o pega el código del otro teléfono.');
+    });
+    return () => {
+      active = false;
+      void started.then(async () => {
+        if (scanner?.isScanning) await scanner.stop();
+      }).catch(() => {});
+    };
+  }, [expectedPrefix]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualCode.trim()) return;
-    if (expectedPrefix && !manualCode.trim().startsWith(expectedPrefix)) {
-      setError(`El código debe iniciar con ${expectedPrefix}`);
-      return;
-    }
-    stopScanner();
-    onScan(manualCode.trim());
+    accept(manualCode);
   };
 
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
       setManualCode(text);
-      if (expectedPrefix && !text.trim().startsWith(expectedPrefix)) {
-        setError(`El código pegado no inicia con ${expectedPrefix}`);
-        return;
-      }
-      stopScanner();
-      onScan(text.trim());
+      accept(text);
     } catch {
       setError('No se pudo leer del portapapeles');
     }
   };
 
   return (
-    <div className="scanner-modal">
+    <FlowDialog label={title} onClose={onClose} trigger={trigger}>
       <div className="scanner-content">
         <div className="scanner-header">
           <h3>
@@ -112,7 +86,7 @@ export const QRScanner: React.FC<QRScannerProps> = ({
             className="btn-icon"
             type="button"
             aria-label="Cerrar escáner"
-            onClick={() => { stopScanner(); onClose(); }}
+            onClick={onClose}
           >
             <X size={20} />
           </button>
@@ -120,12 +94,13 @@ export const QRScanner: React.FC<QRScannerProps> = ({
 
         <div id={scannerContainerId} className="scanner-viewport"></div>
 
-        {error && <div className="alert alert-warning">{error}</div>}
+        {error && <div role="alert" className="alert alert-warning">{error}</div>}
 
         <div className="scanner-fallback">
-          <p className="subtext">¿Problemas con la cámara? Pega el código manualmente:</p>
+          <label htmlFor="manual-qr">Código compartido por el otro teléfono</label>
           <form onSubmit={handleManualSubmit} className="manual-form">
             <input
+              id="manual-qr"
               type="text"
               placeholder={`Ej: ${expectedPrefix || 'SSC1...'}...`}
               value={manualCode}
@@ -143,6 +118,6 @@ export const QRScanner: React.FC<QRScannerProps> = ({
           </form>
         </div>
       </div>
-    </div>
+    </FlowDialog>
   );
 };

@@ -1,3 +1,5 @@
+import { ReceiptStatus, receiptHeading } from '../components/ReceiptStatus';
+import { ExchangeHeading } from '../components/ExchangeHeading';
 import React, { useEffect, useState, useCallback, useRef, lazy, Suspense } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -11,9 +13,12 @@ import {
   parseAmountToStroops,
   formatStroops,
   formatSoles,
+  lookupSubmission,
   checkVoucherRedeemedOnChain,
 } from '../lib/stellar';
 import {
+  getLastReceipt,
+  type Receipt,
   saveKeys,
   getKeys,
   saveMerchantVoucher,
@@ -27,7 +32,7 @@ import {
   CachedVaultRecord,
 } from '../lib/storage';
 import {
-  encodeQRA,
+  encodeSignedQRA,
   decodeQRB,
   verifyVoucherLocally,
   validateVoucherVaultExpiry,
@@ -49,7 +54,7 @@ import {
   Coins,
   Copy,
   Check,
-  ShieldAlert,
+
   Sparkles,
   X,
 } from 'lucide-react';
@@ -75,7 +80,7 @@ function sortMerchantQueue(items: VoucherRecord[]): VoucherRecord[] {
   });
 }
 
-export default function ComercioScreen() {
+export default function ComercioScreen({ online }: { online: boolean }) {
   const [keyRecord, setKeyRecord] = useState<KeyRecord | null>(null);
   const keyRecordRef = useRef<KeyRecord | null>(null);
   const syncingRef = useRef<boolean>(false);
@@ -88,12 +93,8 @@ export default function ComercioScreen() {
 
   // Scanner & last received
   const [scanningQRB, setScanningQRB] = useState<boolean>(false);
-  const [lastReceived, setLastReceived] = useState<{
-    amount: string;
-    signer: string;
-    vaultInfo?: CachedVaultRecord | null;
-    highRiskWarning?: string;
-  } | null>(null);
+  const scanTrigger = useRef<HTMLButtonElement>(null);
+  const [lastReceived, setLastReceived] = useState<Receipt | null>(null);
 
   // Queue & sync
   const [queue, setQueue] = useState<VoucherRecord[]>([]);
@@ -111,7 +112,7 @@ export default function ComercioScreen() {
     }
   }, []);
 
-  const syncPendingVouchers = useCallback(
+  const syncQueue = useCallback(
     async (merchantPubKey?: string) => {
       if (syncingRef.current) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -138,6 +139,32 @@ export default function ComercioScreen() {
       try {
         for (const v of pendings) {
           try {
+            if (v.txHash) {
+              const state = await lookupSubmission(v.txHash);
+              if (state === 'SUCCESS') {
+                await updateMerchantVoucherStatus(v.id, 'liquidado', v.txHash);
+                settledCount++;
+              } else if (state === 'FAILED') {
+                await updateMerchantVoucherStatus(v.id, 'rechazado', v.txHash, 'La red rechazó la operación.');
+                rejectedCount++;
+              } else {
+                pendingConfirmCount++;
+              }
+              continue;
+            }
+            const redeemed = await checkVoucherRedeemedOnChain(v.signer, v.nonce);
+            if (redeemed === null) {
+              networkFailCount++;
+              continue;
+            }
+            if (redeemed) {
+              await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, 'La red registra este identificador como canjeado. Falta el comprobante para atribuir el abono a este vale.');
+              pendingConfirmCount++;
+              continue;
+            }
+            await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, undefined, true);
+            setQueue((current) => current.map((item) => item.id === v.id
+              ? { ...item, submissionStarted: true } : item));
             const res = await fetch('/api/redeem', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -159,21 +186,22 @@ export default function ComercioScreen() {
                 await updateMerchantVoucherStatus(v.id, 'pendiente', data.hash, undefined);
                 // Give ledger ~2.5s to confirm from browser without risking Vercel timeout
                 await new Promise((r) => setTimeout(r, 2500));
-                const confirmed = await checkVoucherRedeemedOnChain(v.signer, v.nonce);
-                if (confirmed === true) {
+                const confirmed = await lookupSubmission(data.hash);
+                if (confirmed === 'SUCCESS') {
                   await updateMerchantVoucherStatus(v.id, 'liquidado', data.hash, undefined);
                   settledCount++;
                 } else {
                   pendingConfirmCount++;
                 }
-              } else {
+              } else if (data.status === 'SUCCESS') {
                 await updateMerchantVoucherStatus(v.id, 'liquidado', data.hash, undefined);
                 settledCount++;
+              } else {
+                networkFailCount++;
               }
-            } else if (data.alreadyRedeemed && v.txHash) {
-              // Previously sent via 202 PENDING and now confirmed on-chain
-              await updateMerchantVoucherStatus(v.id, 'liquidado', v.txHash, undefined);
-              settledCount++;
+            } else if (data.alreadyRedeemed) {
+              await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, 'Identificador canjeado. Falta confirmar el comprobante de este cobro.');
+              pendingConfirmCount++;
             } else {
               const errText = data.error || 'El contrato rechazó el vale.';
               if (res.status >= 500) {
@@ -225,6 +253,17 @@ export default function ComercioScreen() {
     [refreshMerchantBalances]
   );
 
+  const syncPendingVouchers = useCallback(async (merchant?: string) => {
+    if (!navigator.locks) {
+      setStatusMsg({ type: 'warning', text: 'Tus vales están guardados. Abre la app en un navegador con bloqueo entre pestañas para sincronizar.' });
+      return;
+    }
+    await navigator.locks.request('pagoasegurao:merchant-sync:v1', async () => {
+      await syncQueue(merchant);
+      setQueue(sortMerchantQueue(await getMerchantVouchers()));
+    }).catch(() => setStatusMsg({ type: 'error', text: 'No se pudo leer la cola local. Vuelve a abrir la aplicación.' }));
+  }, [syncQueue]);
+
   useEffect(() => {
     async function loadComercio() {
       try {
@@ -255,6 +294,10 @@ export default function ComercioScreen() {
 
         const allVouchers = sortMerchantQueue(await getMerchantVouchers());
         setQueue(allVouchers);
+        const previousReceipt = await getLastReceipt();
+        const latest = allVouchers.reduce<VoucherRecord | undefined>(
+          (last, item) => !last || item.createdAt > last.createdAt ? item : last, undefined);
+        setLastReceived(previousReceipt ?? (latest ? { id: latest.id } : null));
 
         if (typeof navigator === 'undefined' || navigator.onLine) {
           await refreshMerchantBalances(savedKey.publicKey);
@@ -263,7 +306,7 @@ export default function ComercioScreen() {
           }
         }
       } catch (e) {
-        console.error('Error loading merchant', e);
+        setStatusMsg({ type: 'error', text: 'No se pudo abrir el almacenamiento local del comercio. Revisa los permisos del navegador.' });
       }
     }
     loadComercio();
@@ -287,6 +330,13 @@ export default function ComercioScreen() {
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, [keyRecord, refreshMerchantBalances, syncPendingVouchers]);
+
+  const awaitingHash = queue.some(v => v.status === 'pendiente' && v.txHash);
+  useEffect(() => {
+    if (!online || !awaitingHash) return;
+    const timer = window.setTimeout(() => { void syncPendingVouchers(); }, 8000);
+    return () => clearTimeout(timer);
+  }, [online, awaitingHash, queue, syncPendingVouchers]);
 
   const handleCopy = async (text: string, id: string) => {
     try {
@@ -319,10 +369,10 @@ export default function ComercioScreen() {
         type: 'ok',
         text: '¡Cuenta de comercio activa con línea de confianza para Soles (tPEN)! Ya puedes cobrar incluso en Modo Avión.',
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusMsg({
         type: 'error',
-        text: err?.message || 'Error al activar la cuenta de comercio en testnet.',
+        text: err instanceof Error ? err.message : 'Error al activar la cuenta de comercio en testnet.',
       });
     } finally {
       setActivating(false);
@@ -339,8 +389,9 @@ export default function ComercioScreen() {
       return;
     }
 
+    setLastReceived(null);
     setExpectedChargeUnits(units);
-    const qra = encodeQRA(keyRecord.publicKey, units);
+    const qra = encodeSignedQRA(keypairFromSecret(keyRecord.secretKey), units);
     setGeneratedQRA(qra);
     try {
       sessionStorage.setItem(
@@ -348,15 +399,15 @@ export default function ComercioScreen() {
         JSON.stringify({ merchant: keyRecord.publicKey, qrA: qra, expectedUnits: units.toString() })
       );
     } catch {}
-    setStatusMsg({
-      type: 'info',
-      text: `QR-A listo por ${formatSoles(units)}. Muéstralo al cliente para que firme el vale.`,
-    });
+    setStatusMsg(null);
   };
 
   const handleScanQRBResult = async (scannedText: string) => {
     setScanningQRB(false);
-    if (!keyRecord) return;
+    if (!keyRecord || !generatedQRA || !expectedChargeUnits) {
+      setStatusMsg({ type: 'error', text: 'Indica primero el monto de este cobro.' });
+      return;
+    }
 
     const payload = decodeQRB(scannedText);
     if (!payload) {
@@ -377,7 +428,7 @@ export default function ComercioScreen() {
       TESTNET_CONFIG.contractId,
       payload,
       keyRecord.publicKey,
-      expectedChargeUnits || undefined
+      expectedChargeUnits
     );
 
     if (!verification.valid) {
@@ -410,10 +461,10 @@ export default function ComercioScreen() {
       }
     }
 
-    // Only enforce cached expiry if live or still active (an expired cache could predate a new vault offline)
+    // An offline cache can describe an older vault; only a live limit can reject a voucher.
     const currentNowSec = Math.floor(Date.now() / 1000);
     const enforceableVaultExpiry =
-      vaultInfo && (fetchedLiveVault || vaultInfo.expiresAt >= currentNowSec)
+      vaultInfo && fetchedLiveVault
         ? BigInt(vaultInfo.expiresAt)
         : undefined;
     const vaultExpiryCheck = validateVoucherVaultExpiry(payload.expiry, enforceableVaultExpiry);
@@ -440,7 +491,7 @@ export default function ComercioScreen() {
       .join('');
 
     const newVoucher: VoucherRecord = {
-      id: `merchant-val-${payload.signerAddress.slice(-6)}-${payload.nonce}`,
+      id: `merchant-val-${payload.signerAddress}-${payload.nonce}`,
       signer: payload.signerAddress,
       merchant: keyRecord.publicKey,
       amount: payload.amount.toString(),
@@ -451,26 +502,30 @@ export default function ComercioScreen() {
       createdAt: Date.now(),
     };
 
-    await saveMerchantVoucher(newVoucher);
+    const receipt = { id: newVoucher.id, highRiskWarning };
+    const saved = await saveMerchantVoucher(newVoucher, receipt);
+    if (saved.status === 'over-limit') {
+      setStatusMsg({
+        type: 'error',
+        text: `Este comercio solo puede aceptar ${formatSoles(saved.available)} más en vales pendientes de tu cuenta. Ajusta el monto o usa otro método de pago.`,
+      });
+      return;
+    }
+    if (saved.status === 'duplicate') {
+      setStatusMsg({ type: 'warning', text: 'Este vale ya está en tu historial de cobros.' });
+      return;
+    }
     const updatedQueue = sortMerchantQueue(await getMerchantVouchers());
     setQueue(updatedQueue);
 
-    setLastReceived({
-      amount: formatSoles(payload.amount),
-      signer: payload.signerAddress,
-      vaultInfo,
-      highRiskWarning,
-    });
+    setLastReceived(receipt);
 
     setGeneratedQRA(null);
     setExpectedChargeUnits(null);
     try {
       sessionStorage.removeItem(ACTIVE_QRA_STORAGE_KEY);
     } catch {}
-    setStatusMsg({
-      type: 'ok',
-      text: `¡Pago recibido (${formatSoles(payload.amount)}), verificado localmente y pendiente de liquidar!`,
-    });
+    setStatusMsg(null);
 
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       await syncPendingVouchers(keyRecord.publicKey);
@@ -496,7 +551,7 @@ export default function ComercioScreen() {
       {statusMsg && (
         <div className={`alert alert-${statusMsg.type}`}>
           <div className="alert-top-row">
-            <div className="alert-body">
+            <div className="alert-body" role="status" aria-live="polite">
               {statusMsg.type === 'ok' && <CheckCircle size={18} className="inline-icon" />}
               {statusMsg.type === 'error' && <AlertCircle size={18} className="inline-icon" />}
               {statusMsg.type === 'warning' && <AlertCircle size={18} className="inline-icon" />}
@@ -540,6 +595,104 @@ export default function ComercioScreen() {
             </div>
           )}
 
+          {lastReceived && <ReceiptStatus receipt={lastReceived}
+            voucher={queue.find(v => v.id === lastReceived.id)} online={online} />}
+
+          {/* QR-A Display (shown above form so it fits immediately on screen) */}
+          {generatedQRA && (
+            <div className="card qra-card">
+              <div className="card-header">
+                <ExchangeHeading turn="comercio" />
+                <h2 className="charge-amount">
+                  {expectedChargeUnits ? formatSoles(expectedChargeUnits) : `S/ ${amountInput}`}
+                </h2>
+              </div>
+
+              <div className="qr-wrapper">
+                <QRCodeSVG value={generatedQRA} size={220} level="L" fgColor="#0F172A" marginSize={4} />
+              </div>
+
+              <div className="qra-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-block"
+                  ref={scanTrigger}
+                  onClick={() => setScanningQRB(true)}
+                >
+                  <Camera size={18} /> Escanear el vale del cliente
+                </button>
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-block"
+                    onClick={() => handleCopy(generatedQRA, 'qra-code')}
+                  >
+                    {copiedId === 'qra-code' ? <Check size={16} /> : <Copy size={16} />}
+                    {copiedId === 'qra-code' ? 'Copiado' : 'Copiar código de cobro'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      setGeneratedQRA(null);
+                      setExpectedChargeUnits(null);
+                      try {
+                        sessionStorage.removeItem(ACTIVE_QRA_STORAGE_KEY);
+                      } catch {}
+                    }}
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Charge Form */}
+          {!generatedQRA && <div className="card">
+            <div className="card-header">
+              <Coins size={20} className="inline-icon" />
+              <h3>¿Cuánto vas a cobrar?</h3>
+            </div>
+
+            <form onSubmit={handleGenerarCobro} className="form-vertical">
+              <div className="form-group">
+                <label htmlFor="charge-amount">Monto en soles de prueba</label>
+                <div className="input-with-symbol">
+                  <span className="symbol">S/</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    id="charge-amount"
+                    value={amountInput}
+                    onChange={(e) => setAmountInput(e.target.value)}
+                    className="input-text input-large"
+                    required
+                  />
+                </div>
+                <div className="preset-chips">
+                  {PRESET_AMOUNTS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`preset-chip ${amountInput === preset ? 'active' : ''}`}
+                      onClick={() => setAmountInput(preset)}
+                    >
+                      S/ {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="btn-group">
+                <button type="submit" className="btn btn-primary btn-block">
+                  <QrCode size={18} /> Mostrar mi QR de cobro
+                </button>
+
+              </div>
+            </form>
+          </div>}
+
           {/* Header Card */}
           <div className="card merchant-header-card">
             <div className="vault-header">
@@ -561,6 +714,7 @@ export default function ComercioScreen() {
                   target="_blank"
                   rel="noreferrer"
                   className="link-explorer"
+                  aria-label="Ver cuenta en Stellar"
                   title="Ver cuenta en stellar.expert"
                 >
                   <ExternalLink size={13} />
@@ -590,12 +744,13 @@ export default function ComercioScreen() {
                 disabled={syncing || totalPendiente === 0n}
               >
                 <RefreshCw size={15} className={syncing ? 'spin' : ''} />
-                {syncing ? 'Liquidando en Stellar...' : 'Sincronizar y Liquidar'}
+                {syncing ? 'Liquidando en Stellar...' : 'Cobrar vales pendientes'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => refreshMerchantBalances(keyRecord.publicKey)}
+                aria-label="Actualizar saldo"
                 title="Actualizar saldo de Stellar Testnet"
               >
                 <RefreshCw size={15} />
@@ -603,139 +758,14 @@ export default function ComercioScreen() {
             </div>
           </div>
 
-          {/* Last received voucher feedback */}
-          {lastReceived && (
-            <div className={`card ${lastReceived.highRiskWarning ? 'alert-warning-card' : 'alert-ok-card'}`}>
-              <div className="card-header mb-0">
-                <h3>
-                  <CheckCircle size={18} className="inline-icon" /> Pago recibido (firma Ed25519 válida)
-                </h3>
-                <p>
-                  <strong>{lastReceived.amount}</strong> de {lastReceived.signer.slice(0, 6)}...
-                  {lastReceived.signer.slice(-4)}
-                </p>
-                {lastReceived.vaultInfo && (
-                  <p className="subtext mt-6">
-                    Saldo de bóveda según última sincronización:{' '}
-                    <strong>{formatSoles(lastReceived.vaultInfo.balance)}</strong>
-                  </p>
-                )}
-                {lastReceived.highRiskWarning && (
-                  <p className="warn-line mt-6">
-                    <ShieldAlert size={14} className="inline-icon" /> {lastReceived.highRiskWarning}
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* QR-A Display (shown above form so it fits immediately on screen) */}
-          {generatedQRA && (
-            <div className="card qra-card">
-              <div className="card-header">
-                <h3>QR de Cobro (QR-A)</h3>
-                <p>Pide al cliente que escanee este código (funciona sin internet):</p>
-                <h2 className="charge-amount">
-                  {expectedChargeUnits ? formatSoles(expectedChargeUnits) : `S/ ${amountInput}`}
-                </h2>
-              </div>
-
-              <div className="qr-wrapper">
-                <QRCodeSVG value={generatedQRA} size={220} level="L" marginSize={2} />
-              </div>
-
-              <div className="qra-actions">
-                <button
-                  type="button"
-                  className="btn btn-primary btn-block"
-                  onClick={() => setScanningQRB(true)}
-                >
-                  <Camera size={18} /> Escanear Vale del Cliente (QR-B)
-                </button>
-                <div className="btn-group">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-block"
-                    onClick={() => handleCopy(generatedQRA, 'qra-code')}
-                  >
-                    {copiedId === 'qra-code' ? <Check size={16} /> : <Copy size={16} />}
-                    {copiedId === 'qra-code' ? 'Copiado' : 'Copiar QR-A'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => {
-                      setGeneratedQRA(null);
-                      setExpectedChargeUnits(null);
-                      try {
-                        sessionStorage.removeItem(ACTIVE_QRA_STORAGE_KEY);
-                      } catch {}
-                    }}
-                  >
-                    Cancelar
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Charge Form */}
-          <div className="card">
-            <div className="card-header">
-              <Coins size={20} className="inline-icon" />
-              <h3>Nuevo Cobro</h3>
-            </div>
-
-            <form onSubmit={handleGenerarCobro} className="form-vertical">
-              <div className="form-group">
-                <label>Monto a cobrar (Soles · tPEN):</label>
-                <div className="input-with-symbol">
-                  <span className="symbol">S/</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
-                    className="input-text input-large"
-                    required
-                  />
-                </div>
-                <div className="preset-chips">
-                  {PRESET_AMOUNTS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      className={`preset-chip ${amountInput === preset ? 'active' : ''}`}
-                      onClick={() => setAmountInput(preset)}
-                    >
-                      S/ {preset}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="btn-group">
-                <button type="submit" className="btn btn-primary btn-block">
-                  <QrCode size={18} /> Generar QR-A
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-action-pay"
-                  onClick={() => setScanningQRB(true)}
-                >
-                  <Camera size={18} /> Leer QR-B
-                </button>
-              </div>
-            </form>
-          </div>
-
           {/* Scanner Modal for QR-B */}
           {scanningQRB && (
-            <Suspense fallback={<div className="scanner-modal"><div className="scanner-content text-center subtext">Abriendo cámara...</div></div>}>
+            <Suspense fallback={<p role="status" aria-live="polite">Abriendo cámara…</p>}>
               <QRScanner
-                title="Escanear Vale del Cliente (QR-B)"
+                title="Escanear el vale del cliente"
+                trigger={scanTrigger.current}
                 expectedPrefix="SSV1."
-                onScan={handleScanQRBResult}
+                onScan={code => { void handleScanQRBResult(code).catch(() => setStatusMsg({ type: 'error', text: 'No pudimos completar la lectura. Revisa el historial antes de reintentar.' })); }}
                 onClose={() => setScanningQRB(false)}
               />
             </Suspense>
@@ -745,13 +775,13 @@ export default function ComercioScreen() {
           <div className="card">
             <div className="history-header">
               <Clock size={18} />
-              <h4>Cola de Vales ({queue.length})</h4>
+              <h4 tabIndex={-1} id="historial-comercio">Historial de cobros ({queue.length})</h4>
             </div>
 
             {pendingQueue.length > 0 && nextPendingUrgency && (
               <div className="urgency-banner">
                 {pendingQueue.length} vale(s) por liquidar · el más próximo:{' '}
-                <strong>{nextPendingUrgency.label}</strong>
+                <strong>Hora del teléfono · {nextPendingUrgency.label}</strong>
               </div>
             )}
 
@@ -771,16 +801,13 @@ export default function ComercioScreen() {
                             {new Date(v.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                           {urgency && (
-                            <span className={`urgency-badge urgency-${urgency.level}`}>{urgency.label}</span>
+                            <span className={`urgency-badge urgency-${urgency.level}`}>Hora del teléfono · {urgency.label}</span>
                           )}
                         </div>
 
                         <div className="queue-item-status">
                           <span className={`status-badge status-${v.status}`}>
-                            {v.status === 'pendiente' &&
-                              (v.txHash ? 'Confirmando en Stellar' : 'Pendiente de liquidar')}
-                            {v.status === 'liquidado' && 'Liquidado en Stellar'}
-                            {v.status === 'rechazado' && 'Rechazado'}
+                            {receiptHeading(v)}
                           </span>
                           {v.txHash && (
                             <a
@@ -796,6 +823,7 @@ export default function ComercioScreen() {
                         </div>
                       </div>
 
+                      {v.status === 'pendiente' && v.error && <p>{v.error}</p>}
                       {v.status === 'rechazado' && v.error && (
                         <div className="voucher-error-row">
                           <span className="voucher-error-text">{v.error}</span>

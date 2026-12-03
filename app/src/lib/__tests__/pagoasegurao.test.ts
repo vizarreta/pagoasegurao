@@ -16,6 +16,7 @@ import { CONTRACT_ERROR_MAP, parseContractError } from '../../../../api/_errors'
 import { base64urlEncode, base64urlDecode, generateNonce, generateRequestId } from '../qr';
 import {
   encodeQRA,
+  encodeSignedQRA,
   decodeQRA,
   encodeQRB,
   decodeQRB,
@@ -79,6 +80,12 @@ describe('Compact QR encoding and offline Ed25519 voucher verification', () => {
     const qra = encodeQRA(merchantKp.publicKey(), amount);
     assert.ok(qra.startsWith('SSC1.'));
     assert.ok(qra.length < 100);
+
+    const signedCharge = encodeSignedQRA(merchantKp, amount);
+    assert.equal(decodeQRA(signedCharge)?.maxOfflineExposure, 500_000_000n);
+    assert.equal(decodeQRA(signedCharge)?.amount, amount);
+    const changedCharacter = signedCharge[60] === 'A' ? 'B' : 'A';
+    assert.equal(decodeQRA(signedCharge.slice(0, 60) + changedCharacter + signedCharge.slice(61)), null);
 
     const decodedA = decodeQRA(qra);
     assert.ok(decodedA);
@@ -150,7 +157,7 @@ describe('Compact QR encoding and offline Ed25519 voucher verification', () => {
     assert.equal(tamperedSig.valid, false);
   });
 
-  it('rejects expired vouchers locally', () => {
+  it('defers the signed deadline to the ledger even if the device clock is ahead', () => {
     const clientKp = randomKeypair();
     const merchantKp = randomKeypair();
     const pastExpiry = BigInt(Math.floor(Date.now() / 1000) - 60);
@@ -159,7 +166,7 @@ describe('Compact QR encoding and offline Ed25519 voucher verification', () => {
     const decoded = decodeQRB(qrString);
     assert.ok(decoded);
     const check = verifyVoucherLocally(TESTNET_CONFIG.contractId, decoded, merchantKp.publicKey(), 50_000_000n);
-    assert.equal(check.valid, false);
+    assert.equal(check.valid, true);
   });
 
   it('tracks cumulative offline exposure per client and formats urgency labels safely for short demos', () => {
@@ -181,6 +188,13 @@ describe('Compact QR encoding and offline Ed25519 voucher verification', () => {
     assert.ok(exposure.exceedingWarning && exposure.exceedingWarning.includes('acumula'));
 
     // Stale expired vault cache should not trigger false offline warning
+    const currentExposure = evaluateClientExposure('GCLIENT', 150_000_000n, [
+      { signer: 'GCLIENT', amount: '450000000', status: 'pendiente', expiry: String(now) },
+      { signer: 'GCLIENT', amount: '350000000', status: 'pendiente', expiry: String(now + 1) },
+    ], undefined, false, now);
+    assert.equal(currentExposure.priorPendingStroops, 350_000_000n);
+    assert.equal(currentExposure.projectedTotalStroops, 500_000_000n);
+
     const staleExposure = evaluateClientExposure(
       'GCLIENT',
       200_000_000n,

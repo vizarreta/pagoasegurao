@@ -1,5 +1,7 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
 
+import { evaluateClientExposure, MERCHANT_EXPOSURE_LIMIT } from './voucher';
+
 export interface KeyRecord {
   publicKey: string;
   secretKey: string;
@@ -17,7 +19,9 @@ export interface VaultRecord {
   lastSyncedAt?: number;
 }
 
-export interface VoucherRecord {
+export type ChargeStatus = 'pendiente' | 'liquidado' | 'rechazado';
+
+export interface Voucher {
   id: string;
   signer: string;
   merchant: string;
@@ -26,10 +30,17 @@ export interface VoucherRecord {
   expiry: string;
   signature: string;
   qrString?: string;
-  status: 'pendiente' | 'liquidado' | 'rechazado';
+  status: ChargeStatus;
   error?: string;
   txHash?: string;
+  submissionStarted?: boolean;
   createdAt: number;
+}
+
+export type VoucherRecord = Voucher;
+export interface Receipt {
+  id: string;
+  highRiskWarning?: string;
 }
 
 export interface CachedVaultRecord {
@@ -42,6 +53,7 @@ export interface CachedVaultRecord {
 }
 
 interface PagoAseguraoDB extends DBSchema {
+  receipts: { key: string; value: Receipt };
   keys: {
     key: string;
     value: KeyRecord;
@@ -59,6 +71,7 @@ interface PagoAseguraoDB extends DBSchema {
     value: VoucherRecord;
   };
   merchant_vouchers: {
+    indexes: { 'by-signer-nonce': [string, string] };
     key: string;
     value: VoucherRecord;
   };
@@ -69,7 +82,9 @@ interface PagoAseguraoDB extends DBSchema {
 }
 
 const DB_NAME = 'pagoasegurao';
-const DB_VERSION = 4;
+// v5 adds the receipt pointer and indexes the existing signed identities. Future shape changes must migrate records in
+// the upgrade transaction, preserving IDs, pending submissions and signatures.
+const DB_VERSION = 5;
 
 let dbPromise: Promise<IDBPDatabase<PagoAseguraoDB>> | null = null;
 
@@ -77,11 +92,13 @@ export async function getDb(): Promise<IDBPDatabase<PagoAseguraoDB>> {
   if (!dbPromise) {
     dbPromise = openDB<PagoAseguraoDB>(DB_NAME, DB_VERSION, {
       upgrade(db, oldVersion, _newVersion, tx) {
+        if (oldVersion < 5) db.createObjectStore('receipts');
         if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
         if (!db.objectStoreNames.contains('vault')) db.createObjectStore('vault');
         if (!db.objectStoreNames.contains('vouchers')) db.createObjectStore('vouchers');
         if (!db.objectStoreNames.contains('client_vouchers')) db.createObjectStore('client_vouchers');
         if (!db.objectStoreNames.contains('merchant_vouchers')) db.createObjectStore('merchant_vouchers');
+        if (oldVersion < 5) tx.objectStore('merchant_vouchers').createIndex('by-signer-nonce', ['signer', 'nonce']);
         if (!db.objectStoreNames.contains('vault_cache')) db.createObjectStore('vault_cache');
 
         // Migrating from earlier contract deployments to v4 (CDM5ZV...): clear stale vaults & voucher queues
@@ -158,9 +175,37 @@ export async function clearClientVouchers(): Promise<void> {
   await db.clear('client_vouchers');
 }
 
-export async function saveMerchantVoucher(record: VoucherRecord): Promise<void> {
+const LAST_RECEIPT = 'last-received:v1';
+
+export async function getLastReceipt(): Promise<Receipt | undefined> {
+  return (await getDb()).get('receipts', LAST_RECEIPT);
+}
+
+export async function saveMerchantVoucher(record: Voucher, receipt: Receipt): Promise<
+  { status: 'saved' | 'duplicate' } | { status: 'over-limit'; available: bigint }
+> {
   const db = await getDb();
-  await db.put('merchant_vouchers', record, record.id);
+  const tx = db.transaction(['merchant_vouchers', 'receipts'], 'readwrite');
+  const store = tx.objectStore('merchant_vouchers');
+  // Older rows use a shortened signer in their ID. Compare the signed identity too.
+  const existing = await store.index('by-signer-nonce').getKey([record.signer, record.nonce]);
+  if (existing !== undefined || await store.getKey(record.id) !== undefined) {
+    await tx.done;
+    return { status: 'duplicate' };
+  }
+  const queue = await store.getAll();
+  const { priorPendingStroops, projectedTotalStroops } = evaluateClientExposure(
+    record.signer, BigInt(record.amount), queue.filter((v) => v.merchant === record.merchant)
+  );
+  if (projectedTotalStroops > MERCHANT_EXPOSURE_LIMIT) {
+    await tx.done;
+    const remaining = MERCHANT_EXPOSURE_LIMIT - priorPendingStroops;
+    return { status: 'over-limit', available: remaining > 0n ? remaining : 0n };
+  }
+  await store.add(record, record.id);
+  await tx.objectStore('receipts').put(receipt, LAST_RECEIPT);
+  await tx.done;
+  return { status: 'saved' };
 }
 
 export async function getMerchantVouchers(): Promise<VoucherRecord[]> {
@@ -169,24 +214,33 @@ export async function getMerchantVouchers(): Promise<VoucherRecord[]> {
 }
 
 export async function hasMerchantVoucher(signer: string, nonce: string): Promise<boolean> {
-  const all = await getMerchantVouchers();
-  return all.some((v) => v.signer === signer && v.nonce === nonce);
+  const db = await getDb();
+  return (await db.getKeyFromIndex('merchant_vouchers', 'by-signer-nonce', [signer, nonce])) !== undefined;
 }
 
 export async function updateMerchantVoucherStatus(
   id: string,
   status: VoucherRecord['status'],
   txHash?: string,
-  error?: string
+  error?: string,
+  submissionStarted?: boolean
 ): Promise<void> {
   const db = await getDb();
-  const v = await db.get('merchant_vouchers', id);
-  if (v) {
+  const tx = db.transaction('merchant_vouchers', 'readwrite');
+  const v = await tx.store.get(id);
+  if (v && v.status !== 'liquidado') {
+    // Only a definitive rejection may be reset for another submission.
+    if (v.status === 'rechazado' && status === 'pendiente') {
+      delete v.txHash;
+      delete v.submissionStarted;
+    }
+    if (submissionStarted) v.submissionStarted = true;
     v.status = status;
     if (txHash) v.txHash = txHash;
     v.error = error;
-    await db.put('merchant_vouchers', v, id);
+    await tx.store.put(v, id);
   }
+  await tx.done;
 }
 
 export async function clearMerchantVouchers(): Promise<void> {
