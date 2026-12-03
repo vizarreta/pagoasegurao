@@ -255,17 +255,19 @@ fn test_expired_voucher_fails() {
         &initial_balance,
     );
 
-    let expired_time = now - 100;
+    tc.env.ledger().set_timestamp(expires_at);
     let voucher = Voucher {
         signer: tc.signer_pub.clone(),
         merchant: tc.merchant.clone(),
         amount: 100_000_000,
         nonce: 505,
-        expiry: expired_time,
+        expiry: expires_at,
     };
     let sig = sign_voucher(&tc.env, &tc.contract_id, &voucher, &tc.signer_key);
     let res = tc.client.try_redeem(&voucher, &sig);
     assert_eq!(res.err().unwrap().unwrap(), Error::VoucherExpired.into());
+    assert!(!tc.client.is_redeemed(&tc.signer_pub, &voucher.nonce));
+    tc.client.close_vault(&tc.owner, &tc.signer_pub);
 }
 
 // 6. Wrong merchant fails verification

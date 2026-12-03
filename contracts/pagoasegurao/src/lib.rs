@@ -225,7 +225,7 @@ impl PagoAsegurao {
 
         // 2. Expiry checks
         let now = env.ledger().timestamp();
-        if now > voucher.expiry {
+        if now >= voucher.expiry {
             panic_with_error!(&env, Error::VoucherExpired);
         }
 
