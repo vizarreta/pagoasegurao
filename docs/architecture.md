@@ -1,51 +1,74 @@
-# Arquitectura — PagoAsegurao
+# Arquitectura de PagoAsegurao
+
+PagoAsegurao es una PWA React, TypeScript y Vite para intercambiar vales de pago sin señal y liquidarlos al reconectar. El cliente reserva tPEN en una bóveda Soroban. El comercio verifica y guarda el vale por QR en su teléfono. Stellar Testnet confirma el abono. tPEN representa soles de prueba.
 
 ## Componentes
 
-### 1. Contrato Soroban (`contracts/pagoasegurao`)
-- Compilado con `soroban-sdk 29.0.1` al target `wasm32v1-none` (`26,933 bytes` en `cargo build --release`).
-- Activo de prueba `tPEN` (Soles de prueba `S/`, sin valor económico) emitido en Stellar Testnet y envuelto con su Stellar Asset Contract (SAC); su dirección se guarda en almacenamiento de instancia al llamar `initialize(token)`.
-- Almacenamiento persistente con extensión dinámica de TTL (`expires_at + ~1 día`):
-  - `Vault(signer)`: `owner`, `balance`, `expires_at`, `max_per_voucher`.
-  - `Used(signer, nonce)`: marca vales liquidados para evitar doble canje.
-- Funciones exportadas: `initialize`, `get_token`, `open_vault`, `top_up`, `redeem`, `close_vault`, `get_vault`, `is_redeemed`.
-- Seguridad: `vault.owner == owner` en `top_up` y `close_vault`, rechazo de vencimientos pasados, efectos antes de transferencias (CEI) y eventos tipados `#[contractevent]`.
-- Mensaje canónico para firma Ed25519 (161 bytes exactos en Rust y TypeScript):
-  `"PAGOASEGURAO1" || contract_address_xdr || signer(32B) || merchant_address_xdr || amount(i128 BE) || nonce(u64 BE) || expiry(u64 BE)`.
+```mermaid
+flowchart TD
+    Cliente["PWA cliente"]
+    Comercio["PWA comercio"]
+    Cola["IndexedDB del comercio"]
+    Relayer["Relayer en Vercel"]
+    Soroban["Contrato Soroban"]
+    Token["SAC tPEN"]
 
-### 2. App PWA (`app/`)
-- Vite 5 + React 18 + TypeScript estricto + `vite-plugin-pwa` (Workbox precaching de 20 recursos) + `@stellar/stellar-sdk 17.4.0`.
-- Dos modos: **Cliente** y **Comercio**. Interfaz en español y en **Soles (`S/` · `tPEN`)**, pensada para teléfono.
-- `src/polyfills.ts`: polyfill de `Buffer` para Safari iOS y Chrome Android.
-- `src/lib/`:
-  - `stellar.ts`: configuración pública del contrato, serialización canónica, firma/verificación Ed25519, aritmética decimal exacta con `BigInt` stroops (`formatSoles`), y llamadas reales a Testnet (`changeTrust`, `open_vault`, `top_up`, `close_vault`, consultas Horizon y relayer).
-  - `voucher.ts` y `qr.ts`: codificación compacta base64url de `QR-A` (`SSC1.`, 69 chars) y `QR-B` (`SSV1.`, 208 chars) y verificación local sin conexión.
-  - `storage.ts`: IndexedDB v4 (`idb`) con almacenes separados (`keys`, `vault`, `client_vouchers`, `merchant_vouchers`, `vault_cache`).
-  - `src/screens/`: `cliente.tsx` (reconciliación on-chain `is_redeemed` + liberación de retenciones vencidas y estado de vales) y `comercio.tsx` (cola IndexedDB y persistencia de cobro activo).
-- `src/components/QRScanner.tsx`: escaneo por cámara con `html5-qrcode` + entrada manual/portapapeles.
+    Comercio -->|"QR-A · Solicitud de cobro"| Cliente
+    Cliente -->|"QR-B · Vale firmado"| Comercio
+    Comercio <-->|"Verificación y persistencia local"| Cola
+    Comercio -->|"POST /api/redeem al reconectar"| Relayer
+    Relayer -->|"Simula y envía a Stellar Testnet"| Soroban
+    Soroban -->|"Transfiere tPEN al comercio"| Token
+```
 
-### 3. Relayer Serverless (`api/`)
-- Funciones serverless TypeScript ESM nativo para Vercel (`vercel.json`):
-  - `api/_errors.ts`: tabla única `CONTRACT_ERROR_MAP` (`#1`–`#11`) compartida entre relayer y PWA.
-  - `POST /api/redeem`: idempotencia (`is_redeemed`), verificación de trustline `tPEN` del comercio, simulación Soroban con reintentos ante fallos transitorios RPC, traducción de errores `#1`–`#11` a español, patrocinio de comisiones con `RELAYER_SECRET` y respuesta `200`/`202 PENDING` dentro del límite de Vercel Hobby.
-  - `POST /api/faucet`: fondeo XLM vía Friendbot, verificación de trustline y emisión de `S/ 200.00` (`200 tPEN` de prueba) desde `ISSUER_SECRET` con rate limit.
-  - `GET /api/vault/:signer`: simulación de lectura `get_vault` en Soroban y saldos reales en Horizon.
-- Claves secretas (`RELAYER_SECRET`, `ISSUER_SECRET`) únicamente en variables de entorno; nunca en el repositorio.
+| Componente | Responsabilidad |
+| --- | --- |
+| PWA cliente | Prepara la bóveda, valida el cobro, firma el vale con Ed25519 y conserva su historial. |
+| PWA comercio | Genera el cobro, verifica el vale, lo guarda en IndexedDB y sincroniza los pendientes. |
+| Service worker | Mantiene disponibles los recursos de la app para abrirla sin señal después de la primera carga. |
+| Relayer | Consulta el canje y la trustline, simula la operación y patrocina la comisión. |
+| Soroban y SAC tPEN | Validan la bóveda y el vale. Si el canje es válido, transfieren los fondos de prueba. |
 
 ## Flujo de datos
 
-1. Cliente activa cuenta en Testnet (Friendbot + trustline `tPEN` + faucet `S/ 200.00`) y abre bóveda (`open_vault`).
-2. Comercio activa cuenta en Testnet (Friendbot + trustline `tPEN`, una sola vez).
-3. Sin conexión (Modo Avión): comercio muestra `QR-A` (`SSC1.`); cliente escanea, confirma, firma con Ed25519 y muestra `QR-B` (`SSV1.`); comercio escanea `QR-B`, verifica firma localmente y encola en IndexedDB.
-4. Al recuperar señal: comercio sincroniza automáticamente con `/api/redeem`; el relayer patrocina las comisiones y Soroban transfiere `tPEN` (`S/`) desde la bóveda al comercio.
-5. Al vencer la bóveda: cliente ejecuta `close_vault` y recupera el saldo no gastado.
+1. **Preparación en línea.** El cliente activa su cuenta de Testnet y abre una bóveda con monto, vencimiento y tope por vale. El comercio activa su cuenta y su trustline de tPEN.
+2. **Cobro sin señal.** El comercio muestra QR-A con destinatario y monto. La versión firmada, `SSC2`, incluye el límite de exposición. El cliente también puede leer cobros anteriores `SSC1`.
+3. **Emisión sin señal.** El cliente revisa el importe y comprueba su saldo local y los compromisos conocidos con el comercio. Firma un vale y muestra QR-B (`SSV1`). El vale vincula contrato, firmante, destinatario, importe, nonce y vencimiento.
+4. **Recepción sin señal.** El comercio comprueba la firma, el destinatario, el monto, los duplicados y su límite de exposición. Persiste el vale en IndexedDB antes de marcarlo como guardado.
+5. **Reconexión.** La app envía los vales pendientes al relayer. Stellar comprueba el vencimiento y el saldo disponible y confirma la transferencia o rechaza la operación.
 
-## Red y Despliegue (Stellar Testnet)
+## Relayer
 
-- RPC: `https://soroban-testnet.stellar.org` (Protocol 30)
-- Horizon: `https://horizon-testnet.stellar.org`
-- Explorador: `https://stellar.expert/explorer/testnet`
-- Contrato `PagoAsegurao`: `CDM5ZV7D2WSFK2D452KOB26FSURACWVCM4E7ZSWWBAC6LQ7DU6YHQR4J`
-- Token `tPEN` (SAC): `CDSWIWMX6CCOAGJSLEYFKTNN2BPWI3OKF3CFGZQBOSTAJ2FIGJHFDLWK`
-- App HTTPS: https://pagoasegurao.vercel.app
-- Solo testnet. Nunca mainnet.
+| Endpoint | Función |
+| --- | --- |
+| `POST /api/redeem` | Consulta si el nonce ya se liquidó, simula `redeem` y patrocina la comisión. Puede devolver un hash con estado pendiente para reconciliarlo después. |
+| `GET /api/vault/:signer` | Consulta la bóveda y el saldo disponible. |
+| `POST /api/faucet` | Prepara cuentas y entrega fondos de prueba en Testnet. |
+
+Los secretos del relayer y del emisor se configuran en el servidor. Si el resultado de un envío es incierto, la app conserva el intento y consulta la red antes de mostrar un cobro acreditado.
+
+## Contrato Soroban y exposición
+
+| Control | Estado | Comportamiento |
+| --- | --- | --- |
+| Bóveda y tope por vale | Implementado en Soroban | `open_vault`, `top_up` y `close_vault` administran la reserva. `redeem` valida firma, vencimiento, tope y saldo antes de transferir. |
+| Doble canje | Implementado en Soroban | `Used(signer, nonce)` impide acreditar dos veces el mismo vale. Vales distintos pueden liquidarse fuera de orden cuando siguen vigentes y hay saldo para ambos. |
+| Exposición offline | Implementado en la PWA | Límite de S/ 50 en vales pendientes vigentes por cliente y comercio. La app estima la vigencia con la hora disponible. El ledger decide el vencimiento definitivo. |
+| Secuencias | Propuesta | Firmar una secuencia por bóveda y registrar las utilizadas sin imponer orden de canje. Requiere definir migración y retención. |
+| Colateral | Propuesta | Reservar fondos explícitos para compensar conflictos demostrables. Requiere definir evidencia, beneficiario, tope y control de reclamos duplicados. |
+
+Los comercios desconectados conocen sus propias colas. Dos vales distintos pueden superar juntos el saldo de la bóveda y alguno puede ser rechazado al liquidar.
+
+## Estados del vale
+
+| Estado | Qué significa |
+| --- | --- |
+| **Vale guardado** | El comercio verificó el vale y lo guardó localmente. El abono está pendiente. |
+| **Confirmando cobro** | Hay un intento de liquidación cuyo resultado se está comprobando. Un timeout conserva este estado. |
+| **Cobro acreditado** | Stellar confirmó la transferencia. El comprobante puede enlazar al hash de la transacción. |
+| **Cobro rechazado** | Se obtuvo un fallo definitivo. La interfaz muestra el motivo. |
+
+## Implementación y verificación
+
+- [PWA](../app/src), [relayer](../api), [contrato y pruebas de Soroban](../contracts/pagoasegurao/src) y [configuración pública de Testnet](../deployments/testnet.json).
+- La suite local de Soroban incluye una prueba que liquida dos vales de comercios distintos en orden inverso. Para la demo física, comprobar la persistencia tras recargar en modo avión y verificar ambos abonos en el explorador.

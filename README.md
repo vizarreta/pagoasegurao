@@ -70,7 +70,7 @@ Todos los IDs públicos y hashes también están registrados en [`deployments/te
 
 ## 4. Arquitectura del sistema
 
-Ver detalle completo en [`docs/architecture.md`](docs/architecture.md).
+Consulta el [diseño del sistema](docs/architecture.md) para ver el diagrama de componentes, el flujo offline y los estados del vale.
 
 1. **Contrato Inteligente Soroban (`contracts/pagoasegurao`)** — Rust + `soroban-sdk 29.0.1`, compilado al target `wasm32v1-none` (`26,933 bytes` en `cargo build --release`):
    - `initialize(token)` / `get_token()`: registra y consulta el SAC de `tPEN`.
