@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { FlowDialog } from './FlowDialog';
+import { decodeQRA, decodeQRB } from '../lib/voucher';
 import { Camera, Clipboard, X } from 'lucide-react';
 
 interface QRScannerProps {
@@ -19,6 +20,7 @@ export const QRScanner: React.FC<QRScannerProps> = ({
   expectedPrefix,
 }) => {
   const [manualCode, setManualCode] = useState('');
+  const manualInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [cameraFailed, setCameraFailed] = useState(false);
   const [cameraAttempt, setCameraAttempt] = useState(0);
@@ -51,8 +53,12 @@ export const QRScanner: React.FC<QRScannerProps> = ({
         : 'Usa el código QR que muestra PagoAsegurao en el otro teléfono.');
       return;
     }
-    if (!code) return;
     if (consumed.current) return;
+    const decoded = expectingVoucher ? decodeQRB(code) : decodeQRA(code);
+    if (!decoded) {
+      setError('El código está incompleto o no es válido. Vuelve a escanearlo.');
+      return;
+    }
     consumed.current = true;
     onScanRef.current(code);
   }
@@ -124,18 +130,26 @@ export const QRScanner: React.FC<QRScannerProps> = ({
 
         {error && <div role="alert" className="alert alert-warning">{error}</div>}
         {scanHint && !error && <p className="subtext">Centra el QR y mejora la iluminación.</p>}
-        {cameraFailed && <button type="button" className="btn btn-secondary" onClick={() => {
-          setError(null);
-          setCameraFailed(false);
-          setScanHint(false);
-          setCameraAttempt((attempt) => attempt + 1);
-        }}>Reintentar cámara</button>}
+        {cameraFailed && (
+          <div className="btn-group">
+            <button type="button" className="btn btn-secondary" onClick={() => {
+              setError(null);
+              setCameraFailed(false);
+              setScanHint(false);
+              setCameraAttempt((attempt) => attempt + 1);
+            }}>Reintentar cámara</button>
+            <button type="button" className="btn btn-secondary" onClick={() => manualInput.current?.focus()}>
+              Ingresar código
+            </button>
+          </div>
+        )}
 
         <div className="scanner-fallback">
           <label htmlFor="manual-qr">Código compartido por el otro teléfono</label>
           <form onSubmit={handleManualSubmit} className="manual-form">
             <input
               id="manual-qr"
+              ref={manualInput}
               type="text"
               placeholder={`Ej: ${expectedPrefix || 'SSC1...'}...`}
               value={manualCode}

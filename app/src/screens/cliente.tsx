@@ -496,6 +496,7 @@ export default function ClienteScreen() {
   const handleConfirmarPago = async () => {
     if (!keyRecord || !vaultRecord || !scannedQRA || signing.current) return;
     signing.current = true;
+    setStatusMsg(null);
 
     try {
       const kp = keypairFromSecret(keyRecord.secretKey);
@@ -590,7 +591,7 @@ export default function ClienteScreen() {
   return (
     <div className="cliente-container">
       {/* Status alert banner */}
-      {statusMsg && (
+      {statusMsg && !(step === 'confirm_pay' && statusMsg.type === 'error') && (
         <div className={`alert alert-${statusMsg.type}`}>
           <div className="alert-top-row">
             <div className="alert-body" role="status" aria-live="polite">
@@ -654,12 +655,16 @@ export default function ClienteScreen() {
                 <button
                   type="button"
                   className="btn-chip"
+                  aria-label={`Copiar dirección del cliente ${keyRecord.publicKey.slice(0, 6)}…${keyRecord.publicKey.slice(-4)}`}
                   onClick={() => handleCopy(keyRecord.publicKey, 'client-addr')}
                   title={keyRecord.publicKey}
                 >
                   {keyRecord.publicKey.slice(0, 6)}...{keyRecord.publicKey.slice(-4)}
                   {copiedId === 'client-addr' ? <Check size={12} /> : <Copy size={12} />}
                 </button>
+                <span className="visually-hidden" role="status">
+                  {copiedId === 'client-addr' ? 'Dirección copiada' : ''}
+                </span>
                 <a
                   href={`${TESTNET_CONFIG.explorerBase}/account/${keyRecord.publicKey}`}
                   target="_blank"
@@ -912,6 +917,9 @@ export default function ClienteScreen() {
                     Al confirmar, muestra tu vale al comercio para que pueda cobrarlo cuando vuelva la señal.
                   </p>
                 </div>
+                {statusMsg?.type === 'error' && (
+                  <p className="alert alert-error" role="alert">{statusMsg.text}</p>
+                )}
                 <div className="btn-group">
                   <button className="btn btn-secondary" onClick={() => setStep('boveda')}>
                     Cancelar
@@ -986,12 +994,14 @@ export default function ClienteScreen() {
           )}
 
           {/* Client Voucher History */}
-          {history.length > 0 && (
-            <div className="card history-card">
-              <div className="history-header">
-                <History size={18} />
-                <h4>Vales Emitidos ({history.length})</h4>
-              </div>
+          <div className="card history-card">
+            <div className="history-header">
+              <History size={18} />
+              <h4>Vales Emitidos ({history.length})</h4>
+            </div>
+            {history.length === 0 ? (
+              <p className="subtext">Aún no has emitido vales. Aquí podrás volver a ver el QR de los vales pendientes.</p>
+            ) : (
               <ul className="history-list">
                 {history.map((v) => {
                   const badgeStatus =
@@ -1038,8 +1048,8 @@ export default function ClienteScreen() {
                   );
                 })}
               </ul>
-            </div>
-          )}
+            )}
+          </div>
 
           <p className="disclaimer-note">
             tPEN (S/) es un activo de prueba sin valor económico en Stellar Testnet (no son soles reales). Las claves

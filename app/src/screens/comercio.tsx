@@ -681,7 +681,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
               <h3>¿Cuánto vas a cobrar?</h3>
             </div>
 
-            <form onSubmit={handleGenerarCobro} className="form-vertical">
+            <form id="formulario-cobro" onSubmit={handleGenerarCobro} className="form-vertical">
               <div className="form-group">
                 <label htmlFor="merchant-name">Nombre del comercio (opcional)</label>
                 <input id="merchant-name" className="input-text" maxLength={24}
@@ -734,12 +734,16 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                 <button
                   type="button"
                   className="btn-chip"
+                  aria-label={`Copiar dirección del comercio ${keyRecord.publicKey.slice(0, 6)}…${keyRecord.publicKey.slice(-4)}`}
                   onClick={() => handleCopy(keyRecord.publicKey, 'merchant-addr')}
                   title={keyRecord.publicKey}
                 >
                   {keyRecord.publicKey.slice(0, 6)}...{keyRecord.publicKey.slice(-4)}
                   {copiedId === 'merchant-addr' ? <Check size={12} /> : <Copy size={12} />}
                 </button>
+                <span className="visually-hidden" role="status">
+                  {copiedId === 'merchant-addr' ? 'Dirección copiada' : ''}
+                </span>
                 <a
                   href={`${TESTNET_CONFIG.explorerBase}/account/${keyRecord.publicKey}`}
                   target="_blank"
@@ -817,7 +821,21 @@ export default function ComercioScreen({ online }: { online: boolean }) {
             )}
 
             {queue.length === 0 ? (
-              <p className="subtext text-center">Aún no has recibido vales.</p>
+              <div className="text-center">
+                <p className="subtext">Aún no has recibido vales.</p>
+                {!generatedQRA && (
+                  <a className="btn btn-secondary" href="#formulario-cobro"
+                    onClick={(event) => {
+                      const amount = document.getElementById('charge-amount');
+                      if (amount instanceof HTMLInputElement) {
+                        event.preventDefault();
+                        amount.focus();
+                      }
+                    }}>
+                    Generar cobro
+                  </a>
+                )}
+              </div>
             ) : (
               <ul className="queue-list">
                 {queue.map((v) => {
