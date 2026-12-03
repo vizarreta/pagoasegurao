@@ -35,8 +35,13 @@ export function ReceiptStatus({ receipt, voucher, online }: {
         <h2>{heading}</h2>
         <strong className="charge-amount">{formatSoles(voucher.amount)}</strong>
         <p>{detail}</p>
-        {!settled && !rejected && <p>Vigencia por confirmar en la red. El vale incluye el vencimiento firmado y carece de hora de emisión.</p>}
+
       </div>
+      {!settled && !rejected && <details className="receipt-details">
+        <summary>Ver detalle del vale</summary>
+        <p>Stellar comprobará el vencimiento al liquidar el cobro.</p>
+      </details>}
+      {!settled && <a href="#historial-comercio">Ver historial de cobros</a>}
       {receipt.highRiskWarning && <p className="warn-line">{receipt.highRiskWarning}</p>}
       {voucher.txHash && <a href={`${TESTNET_CONFIG.explorerBase}/tx/${voucher.txHash}`}
         target="_blank" rel="noreferrer">Ver operación en Stellar</a>}

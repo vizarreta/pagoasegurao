@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { VercelRequest, VercelResponse } from '@vercel/node';
 import {
   Keypair,
@@ -22,9 +23,9 @@ async function withRpcRetry<T>(fn: () => Promise<T>, maxRetries = 2, delayMs = 3
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
-    } catch (err: any) {
+    } catch (err: unknown) {
       lastErr = err;
-      const msg = String(err?.message || '');
+      const msg = err instanceof Error ? err.message : String(err);
       const isTransient = /fetch|network|timeout|ECONNRESET|ETIMEDOUT|502|503|504|429|TRY_AGAIN_LATER/i.test(msg);
       if (!isTransient || attempt === maxRetries) {
         throw err;
@@ -47,6 +48,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ ok: false, error: 'Método no permitido' });
   }
 
+  const requestId = randomUUID();
+  let stage = 'validation';
+  let transactionHash: string | undefined;
+  res.setHeader('X-Request-Id', requestId);
   try {
     const config = getConfig();
     if (!config.relayerSecret) {
@@ -71,35 +76,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(400).json({ ok: false, error: 'Faltan los datos del vale o la firma criptográfica.' });
     }
 
-    if (!StrKey.isValidEd25519PublicKey(voucher.signer)) {
+    if (typeof voucher.signer !== 'string' || !StrKey.isValidEd25519PublicKey(voucher.signer)) {
       return res.status(400).json({ ok: false, error: 'Clave pública del cliente inválida.' });
     }
-    if (!StrKey.isValidEd25519PublicKey(voucher.merchant)) {
+    if (typeof voucher.merchant !== 'string' || !StrKey.isValidEd25519PublicKey(voucher.merchant)) {
       return res.status(400).json({ ok: false, error: 'Dirección del comercio inválida.' });
     }
-    if (!/^[0-9a-fA-F]{128}$/.test(signature)) {
+    if (typeof signature !== 'string' || !/^[0-9a-fA-F]{128}$/.test(signature)) {
       return res.status(400).json({ ok: false, error: 'Formato de firma Ed25519 inválido (se esperan 64 bytes hex).' });
     }
 
-    let amountBig: bigint;
-    let nonceBig: bigint;
-    let expiryBig: bigint;
-    try {
-      amountBig = BigInt(voucher.amount);
-      nonceBig = BigInt(voucher.nonce);
-      expiryBig = BigInt(voucher.expiry);
-    } catch {
-      return res.status(400).json({ ok: false, error: 'Monto, nonce o fecha de vencimiento inválidos.' });
+    const isDecimal = (value: unknown): value is string =>
+      typeof value === 'string' && /^[0-9]{1,39}$/.test(value);
+    if (!isDecimal(voucher.amount) || !isDecimal(voucher.nonce) || !isDecimal(voucher.expiry)) {
+      return res.status(400).json({ ok: false, error: 'Usa cadenas decimales para monto, nonce y vencimiento.' });
     }
 
-    if (amountBig <= 0n) {
-      return res.status(400).json({ ok: false, error: 'El monto del vale debe ser mayor a cero.' });
+    const amountBig = BigInt(voucher.amount);
+    const nonceBig = BigInt(voucher.nonce);
+    const expiryBig = BigInt(voucher.expiry);
+    if (amountBig <= 0n || amountBig >= (1n << 127n) ||
+        nonceBig >= (1n << 64n) || expiryBig >= (1n << 64n)) {
+      return res.status(400).json({ ok: false, error: 'Vale fuera de los rangos permitidos.' });
     }
 
     const relayerKp = Keypair.fromSecret(config.relayerSecret);
     const server = new rpc.Server(config.rpcUrl);
 
     // Idempotency check: inspect if already redeemed on-chain
+    stage = 'check_redeemed';
     const alreadyRedeemed = await checkIsRedeemedOnChain(
       server,
       config.contractId,
@@ -117,12 +122,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // Verify merchant account exists and has tPEN trustline before submitting
+    stage = 'horizon';
     const merchantInfo = await fetchHorizonBalances(
       voucher.merchant,
       config.tokenIssuer,
       config.horizonUrl,
-      config.assetCode
-    );
+      config.assetCode,
+      true
+    ).catch(() => null);
+    if (merchantInfo === null) {
+      console.warn({ requestId, stage, code: 'horizon_unavailable' });
+      return res.status(503).json({ ok: false, requestId, error: 'No pudimos consultar la cuenta. El vale sigue pendiente.' });
+    }
     if (!merchantInfo.exists) {
       return res.status(400).json({
         ok: false,
@@ -168,6 +179,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       args: [voucherScVal, xdr.ScVal.scvBytes(sigBytes)],
     });
 
+    stage = 'prepare';
     const relayerAccount = await withRpcRetry(() => server.getAccount(relayerKp.publicKey()));
     // Note: base fee is just an initial ceiling; server.prepareTransaction replaces it dynamically with Soroban resource fee.
     const tx = new TransactionBuilder(relayerAccount, {
@@ -193,8 +205,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const prepared = await withRpcRetry(() => server.prepareTransaction(tx));
     prepared.sign(relayerKp);
-    const sendRes = await withRpcRetry(() => server.sendTransaction(prepared));
+    transactionHash = Buffer.from(prepared.hash()).toString('hex');
+    const submissionExpiresAt = Number(tx.timeBounds?.maxTime ?? 0);
+    const pending = () => res.status(202).json({
+      ok: true, hash: transactionHash, status: 'PENDING', submissionExpiresAt,
+    });
+    stage = 'submit';
+    const sendRes = await withRpcRetry(() => server.sendTransaction(prepared)).catch(() => null);
+    if (!sendRes || sendRes.status === 'TRY_AGAIN_LATER') {
+      console.warn({ requestId, stage, hash: transactionHash, code: sendRes?.status ?? 'submission_unknown' });
+      return pending();
+    }
     if (sendRes.status === 'ERROR') {
+      console.warn({ requestId, stage, hash: transactionHash, code: sendRes.status });
       return res.status(502).json({
         ok: false,
         error: 'Stellar Testnet rechazó el envío de la transacción. Intenta nuevamente.',
@@ -202,23 +225,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    let finalTx: { status: 'SUCCESS' | 'FAILED'; hash: string } | null = null;
+    stage = 'confirm';
+    let finalTx: Awaited<ReturnType<typeof waitForTransaction>>;
     try {
-      // Wait up to 4s so total execution stays safely under Vercel Hobby 10s limit
-      finalTx = await waitForTransaction(server, sendRes.hash, 4, 1000);
+      finalTx = await waitForTransaction(server, transactionHash, 2, 700);
     } catch {
-      // Si el ledger tarda más de 4s, devolvemos 202 Accepted con hash para evitar timeout en Vercel
-      return res.status(202).json({
-        ok: true,
-        hash: sendRes.hash,
-        status: 'PENDING',
-        explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sendRes.hash}`,
-        sponsoredBy: relayerKp.publicKey(),
-        message: 'Transacción aceptada por Stellar Testnet; confirmación en curso en el ledger.',
-      });
+      return pending();
     }
 
     if (finalTx.status !== 'SUCCESS') {
+      console.warn({ requestId, stage, hash: transactionHash, code: finalTx.status });
       return res.status(400).json({
         ok: false,
         hash: sendRes.hash,
@@ -233,10 +249,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sendRes.hash}`,
       sponsoredBy: relayerKp.publicKey(),
     });
-  } catch (err: any) {
+  } catch (error: unknown) {
+    console.error({ requestId, stage, hash: transactionHash, code: error instanceof Error ? error.name : 'unknown' });
     return res.status(500).json({
       ok: false,
-      error: err?.message || 'Error interno en el relayer de Stellar Testnet.',
+      requestId,
+      error: 'No pudimos procesar el cobro en Stellar Testnet.',
     });
   }
 }

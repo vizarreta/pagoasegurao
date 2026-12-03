@@ -38,10 +38,11 @@ export async function fetchHorizonBalances(
   accountPubKey: string,
   issuerPubKey: string,
   horizonUrl = DEFAULT_HORIZON_URL,
-  assetCode = ASSET_CODE
+  assetCode = ASSET_CODE,
+  propagateFailure = false
 ): Promise<HorizonBalances> {
   try {
-    const res = await fetch(`${horizonUrl}/accounts/${accountPubKey}`);
+    const res = await fetch(`${horizonUrl}/accounts/${accountPubKey}`, { signal: AbortSignal.timeout(2500) });
     if (res.status === 404) {
       return { exists: false, xlm: '0', balance: '0', hasTrustline: false };
     }
@@ -59,7 +60,8 @@ export async function fetchHorizonBalances(
       balance: token ? token.balance : '0',
       hasTrustline: Boolean(token),
     };
-  } catch {
+  } catch (error: unknown) {
+    if (propagateFailure) throw error;
     return { exists: false, xlm: '0', balance: '0', hasTrustline: false };
   }
 }

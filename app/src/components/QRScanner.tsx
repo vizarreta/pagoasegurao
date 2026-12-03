@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { FlowDialog } from './FlowDialog';
 import { Camera, Clipboard, X } from 'lucide-react';
@@ -20,20 +20,38 @@ export const QRScanner: React.FC<QRScannerProps> = ({
 }) => {
   const [manualCode, setManualCode] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [cameraFailed, setCameraFailed] = useState(false);
+  const [cameraAttempt, setCameraAttempt] = useState(0);
+  const [scanHint, setScanHint] = useState(false);
   const scannerContainerId = 'qr-camera-stream';
-  const wrongCode = expectedPrefix === 'SSV1.'
-    ? 'Espera a que el cliente confirme el monto y te muestre su vale.'
-    : 'Pide al comercio que muestre su QR de cobro.';
+  const expectingVoucher = expectedPrefix === 'SSV1.';
   const onScanRef = useRef(onScan);
   onScanRef.current = onScan;
   const consumed = useRef(false);
+  const closed = useRef(false);
+
+  useLayoutEffect(() => {
+    closed.current = false;
+    return () => { closed.current = true; };
+  }, []);
+
+  const closeScanner = () => {
+    closed.current = true;
+    onClose();
+  };
 
   function accept(raw: string) {
+    if (closed.current) return;
     const code = raw.trim();
-    if (!code || (expectedPrefix && !code.startsWith(expectedPrefix))) {
-      setError(wrongCode);
+    const isCharge = /^SSC[123]\./.test(code);
+    const isVoucher = code.startsWith('SSV1.');
+    if (expectedPrefix && !(expectingVoucher ? isVoucher : isCharge)) {
+      setError(isCharge ? 'Escaneaste un cobro. Pide al cliente que muestre su vale.'
+        : isVoucher ? 'Escaneaste un vale. Pide al comercio que muestre su QR de cobro.'
+        : 'Usa el código QR que muestra PagoAsegurao en el otro teléfono.');
       return;
     }
+    if (!code) return;
     if (consumed.current) return;
     consumed.current = true;
     onScanRef.current(code);
@@ -42,6 +60,7 @@ export const QRScanner: React.FC<QRScannerProps> = ({
   useEffect(() => {
     let active = true;
     let scanner: Html5Qrcode | undefined;
+    let hintTimer: ReturnType<typeof setTimeout> | undefined;
     const start = async () => {
       if (!active) return;
       scanner = new Html5Qrcode(scannerContainerId);
@@ -49,16 +68,24 @@ export const QRScanner: React.FC<QRScannerProps> = ({
         code => { if (active) accept(code); }, () => {});
     };
     // Defer startup so StrictMode cleanup can cancel before requesting the camera.
-    const started = Promise.resolve().then(start).catch(() => {
-      if (active) setError('No se pudo abrir la cámara. Permite su uso o pega el código del otro teléfono.');
+    const started = Promise.resolve().then(start).then(() => {
+      if (active && !consumed.current) hintTimer = setTimeout(() => setScanHint(true), 3000);
+    }).catch((error: unknown) => {
+      if (!active) return;
+      const message = String(error);
+      setCameraFailed(true);
+      setError(/NotAllowedError|PermissionDenied|permission denied/i.test(message)
+        ? 'Permite el acceso a la cámara en los ajustes del sitio o ingresa el código manualmente.'
+        : 'No pudimos iniciar la cámara. Si otra aplicación la está usando, ciérrala y vuelve a intentar.');
     });
     return () => {
       active = false;
+      clearTimeout(hintTimer);
       void started.then(async () => {
         if (scanner?.isScanning) await scanner.stop();
       }).catch(() => {});
     };
-  }, [expectedPrefix]);
+  }, [expectedPrefix, cameraAttempt]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,15 +95,16 @@ export const QRScanner: React.FC<QRScannerProps> = ({
   const handlePaste = async () => {
     try {
       const text = await navigator.clipboard.readText();
+      if (closed.current) return;
       setManualCode(text);
       accept(text);
     } catch {
-      setError('No se pudo leer del portapapeles');
+      if (!closed.current) setError('No se pudo leer del portapapeles');
     }
   };
 
   return (
-    <FlowDialog label={title} onClose={onClose} trigger={trigger}>
+    <FlowDialog label={title} onClose={closeScanner} trigger={trigger}>
       <div className="scanner-content">
         <div className="scanner-header">
           <h3>
@@ -86,7 +114,7 @@ export const QRScanner: React.FC<QRScannerProps> = ({
             className="btn-icon"
             type="button"
             aria-label="Cerrar escáner"
-            onClick={onClose}
+            onClick={closeScanner}
           >
             <X size={20} />
           </button>
@@ -95,6 +123,13 @@ export const QRScanner: React.FC<QRScannerProps> = ({
         <div id={scannerContainerId} className="scanner-viewport"></div>
 
         {error && <div role="alert" className="alert alert-warning">{error}</div>}
+        {scanHint && !error && <p className="subtext">Centra el QR y mejora la iluminación.</p>}
+        {cameraFailed && <button type="button" className="btn btn-secondary" onClick={() => {
+          setError(null);
+          setCameraFailed(false);
+          setScanHint(false);
+          setCameraAttempt((attempt) => attempt + 1);
+        }}>Reintentar cámara</button>}
 
         <div className="scanner-fallback">
           <label htmlFor="manual-qr">Código compartido por el otro teléfono</label>

@@ -87,6 +87,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
   const [balances, setBalances] = useState<AccountBalances | null>(null);
   const [activating, setActivating] = useState<boolean>(false);
 
+  const [merchantName, setMerchantName] = useState('');
   const [amountInput, setAmountInput] = useState<string>('5.00');
   const [generatedQRA, setGeneratedQRA] = useState<string | null>(null);
   const [expectedChargeUnits, setExpectedChargeUnits] = useState<bigint | null>(null);
@@ -140,13 +141,23 @@ export default function ComercioScreen({ online }: { online: boolean }) {
         for (const v of pendings) {
           try {
             if (v.txHash) {
-              const state = await lookupSubmission(v.txHash);
-              if (state === 'SUCCESS') {
+              const submission = await lookupSubmission(v.txHash);
+              if (submission.status === 'SUCCESS') {
                 await updateMerchantVoucherStatus(v.id, 'liquidado', v.txHash);
                 settledCount++;
-              } else if (state === 'FAILED') {
+              } else if (submission.status === 'FAILED') {
                 await updateMerchantVoucherStatus(v.id, 'rechazado', v.txHash, 'La red rechazó la operación.');
                 rejectedCount++;
+              } else if (v.submissionExpiresAt && submission.latestLedgerCloseTime > v.submissionExpiresAt &&
+                         await checkVoucherRedeemedOnChain(v.signer, v.nonce) === false) {
+                // Leave the expired attempt out of the next submission. Soroban still guards the nonce.
+                await updateMerchantVoucherStatus(v.id, 'pendiente', null);
+                if (BigInt(submission.latestLedgerCloseTime) >= BigInt(v.expiry)) {
+                  await updateMerchantVoucherStatus(v.id, 'rechazado', undefined, 'El vale venció antes de acreditarse.');
+                  rejectedCount++;
+                } else {
+                  pendingConfirmCount++;
+                }
               } else {
                 pendingConfirmCount++;
               }
@@ -183,11 +194,15 @@ export default function ComercioScreen({ online }: { online: boolean }) {
             const data = await res.json();
             if (res.ok && data.ok && data.hash) {
               if (data.status === 'PENDING' || res.status === 202) {
-                await updateMerchantVoucherStatus(v.id, 'pendiente', data.hash, undefined);
+                const expiry = data.submissionExpiresAt;
+                await updateMerchantVoucherStatus(
+                  v.id, 'pendiente', data.hash, undefined, true,
+                  typeof expiry === 'number' && Number.isSafeInteger(expiry) && expiry > 0 ? expiry : undefined
+                );
                 // Give ledger ~2.5s to confirm from browser without risking Vercel timeout
                 await new Promise((r) => setTimeout(r, 2500));
                 const confirmed = await lookupSubmission(data.hash);
-                if (confirmed === 'SUCCESS') {
+                if (confirmed.status === 'SUCCESS') {
                   await updateMerchantVoucherStatus(v.id, 'liquidado', data.hash, undefined);
                   settledCount++;
                 } else {
@@ -207,7 +222,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
               if (res.status >= 500) {
                 networkFailCount++;
               } else {
-                await updateMerchantVoucherStatus(v.id, 'rechazado', undefined, errText);
+                await updateMerchantVoucherStatus(v.id, 'rechazado', typeof data.hash === 'string' ? data.hash : undefined, errText);
                 rejectedCount++;
               }
             }
@@ -389,9 +404,15 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       return;
     }
 
+    let qra: string;
+    try {
+      qra = encodeSignedQRA(keypairFromSecret(keyRecord.secretKey), units, merchantName);
+    } catch (error) {
+      setStatusMsg({ type: 'error', text: error instanceof Error ? error.message : 'No se pudo generar el cobro.' });
+      return;
+    }
     setLastReceived(null);
     setExpectedChargeUnits(units);
-    const qra = encodeSignedQRA(keypairFromSecret(keyRecord.secretKey), units);
     setGeneratedQRA(qra);
     try {
       sessionStorage.setItem(
@@ -533,7 +554,12 @@ export default function ComercioScreen({ online }: { online: boolean }) {
   };
 
   const handleRetryVoucher = async (id: string) => {
-    await updateMerchantVoucherStatus(id, 'pendiente', undefined, undefined);
+    try {
+      await updateMerchantVoucherStatus(id, 'pendiente');
+    } catch (error: unknown) {
+      setStatusMsg({ type: 'error', text: error instanceof Error ? error.message : 'No pudimos reactivar el vale.' });
+      return;
+    }
     const updated = sortMerchantQueue(await getMerchantVouchers());
     setQueue(updated);
     if (keyRecord) {
@@ -656,6 +682,11 @@ export default function ComercioScreen({ online }: { online: boolean }) {
             </div>
 
             <form onSubmit={handleGenerarCobro} className="form-vertical">
+              <div className="form-group">
+                <label htmlFor="merchant-name">Nombre del comercio (opcional)</label>
+                <input id="merchant-name" className="input-text" maxLength={24}
+                  value={merchantName} onChange={(event) => setMerchantName(event.target.value)} />
+              </div>
               <div className="form-group">
                 <label htmlFor="charge-amount">Monto en soles de prueba</label>
                 <div className="input-with-symbol">

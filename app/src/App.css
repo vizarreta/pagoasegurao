@@ -1026,3 +1026,31 @@ input, select, .card, .scanner-viewport { min-width: 0; max-width: 100%; }
 
 
 .btn-secondary { border: 1px solid var(--border); }
+
+.offline-guidance {
+  margin: 0.5rem 0 0.75rem;
+  padding: 0.65rem 0.85rem;
+  border-inline-start: 3px solid var(--warning);
+  border-radius: 0.4rem;
+  font-size: 0.9rem;
+}
+
+.confirm-amount h2 {
+  font-size: clamp(2rem, 9vw, 3rem);
+  line-height: 1.1;
+}
+
+.payment-recipient {
+  margin: 0.5rem 0;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.payment-address, .receipt-details {
+  margin-block: 0.5rem;
+}
+
+.payment-address summary, .receipt-details summary {
+  cursor: pointer;
+  padding-block: 0.35rem;
+}

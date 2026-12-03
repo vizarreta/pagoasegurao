@@ -17,6 +17,7 @@ export interface QRAPayload {
   amount: bigint;
   requestId: Uint8Array;
   maxOfflineExposure?: bigint;
+  merchantName?: string;
 }
 
 export interface QRBPayload {
@@ -69,34 +70,46 @@ export function encodeQRA(merchantAddress: string, amount: bigint, requestId?: U
 }
 
 // SSC2 authenticates the original charge fields and the merchant's exposure limit.
-export function encodeSignedQRA(merchant: Keypair, amount: bigint): string {
+export function encodeSignedQRA(merchant: Keypair, amount: bigint, merchantName = ""): string {
   const original = base64urlDecode(encodeQRA(merchant.publicKey(), amount).slice(5));
-  const body = new Uint8Array(56);
+  const encoder = new TextEncoder();
+  const name = encoder.encode(merchantName.trim());
+  if (name.length > 96) throw new Error('Usa un nombre de comercio más corto.');
+  const prefix = name.length ? 'SSC3.' : 'SSC2.';
+  const body = new Uint8Array(56 + name.length);
   body.set(original);
   writeBigInt64BE(body, 48, MERCHANT_EXPOSURE_LIMIT);
-  const message = new TextEncoder().encode(`SSC2.${base64urlEncode(body)}`);
-  const signed = new Uint8Array(120);
+  body.set(name, 56);
+  const message = encoder.encode(`${prefix}${base64urlEncode(body)}`);
+  const signed = new Uint8Array(body.length + 64);
   signed.set(body);
-  signed.set(signMessage(merchant, message), 56);
-  return `SSC2.${base64urlEncode(signed)}`;
+  signed.set(signMessage(merchant, message), body.length);
+  return `${prefix}${base64urlEncode(signed)}`;
 }
 
 export function decodeQRA(qrString: string): QRAPayload | null {
   const trimmed = qrString.trim();
-  const signed = trimmed.startsWith('SSC2.');
+  const named = trimmed.startsWith('SSC3.');
+  const signed = named || trimmed.startsWith('SSC2.');
   if (!signed && !trimmed.startsWith('SSC1.')) return null;
   try {
     const raw = base64urlDecode(trimmed.slice(5));
-    if (raw.length !== (signed ? 120 : 48)) return null;
+    if (named ? raw.length <= 120 || raw.length > 216 : raw.length !== (signed ? 120 : 48)) return null;
 
     const merchantPubKey = raw.slice(0, 32);
     const merchantAddress = publicKeyToStrKey(merchantPubKey);
     const amount = readBigInt64BE(raw, 32);
     const requestId = raw.slice(40, 48);
     const maxOfflineExposure = signed ? readBigInt64BE(raw, 48) : undefined;
+    let merchantName: string | undefined;
     if (signed) {
-      const message = new TextEncoder().encode(`SSC2.${base64urlEncode(raw.slice(0, 56))}`);
-      if (!maxOfflineExposure || !verifySignature(merchantPubKey, message, raw.slice(56))) return null;
+      const end = raw.length - 64;
+      const message = new TextEncoder().encode(`${trimmed.slice(0, 5)}${base64urlEncode(raw.slice(0, end))}`);
+      if (!maxOfflineExposure || !verifySignature(merchantPubKey, message, raw.slice(end))) return null;
+      if (named) {
+        merchantName = new TextDecoder('utf-8', { fatal: true }).decode(raw.slice(56, end)).trim();
+        if (!merchantName) return null;
+      }
     }
 
     return {
@@ -105,6 +118,7 @@ export function decodeQRA(qrString: string): QRAPayload | null {
       amount,
       requestId,
       maxOfflineExposure,
+      merchantName,
     };
   } catch {
     return null;

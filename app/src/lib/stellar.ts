@@ -416,5 +416,5 @@ export async function checkVoucherRedeemedOnChain(
 
 export async function lookupSubmission(hash: string) {
   const server = new rpc.Server(TESTNET_CONFIG.rpcUrl);
-  return (await server.getTransaction(hash)).status;
+  return await server.getTransaction(hash);
 }

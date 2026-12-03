@@ -66,6 +66,11 @@ export default function App() {
         </div>
       </header>
 
+      {!online && <p className="offline-guidance">
+        {mode === 'comercio' ? 'Los vales se guardan y se envían al recuperar la conexión.'
+          : 'Puedes pagar sin señal con el saldo que ya apartaste.'}
+      </p>}
+
       {/* Role Navigation Tabs */}
       <nav className="role-nav" aria-label="Elegir rol">
         <button

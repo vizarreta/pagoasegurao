@@ -895,12 +895,19 @@ export default function ClienteScreen() {
                   <h3>Revisa tu pago</h3>
                 </div>
                 <div className="confirm-box">
-                  <p className="subtext">Comercio receptor:</p>
-                  <p className="merchant-addr">{scannedQRA.merchantAddress}</p>
                   <div className="confirm-amount">
                     <span>Monto a pagar:</span>
                     <h2>{formatSoles(scannedQRA.amount)}</h2>
                   </div>
+                  <p className="payment-recipient">{scannedQRA.merchantName
+                    ? `Para ${scannedQRA.merchantName}` : 'Comercio receptor'}</p>
+                  <details className="payment-address">
+                    <summary>{scannedQRA.merchantAddress.slice(0, 4)}…{scannedQRA.merchantAddress.slice(-4)}</summary>
+                    <button type="button" className="btn btn-secondary"
+                      onClick={() => handleCopy(scannedQRA.merchantAddress, 'recipient')}>
+                      {copiedId === 'recipient' ? 'Dirección copiada' : 'Copiar dirección'}
+                    </button>
+                  </details>
                   <p className="subtext">
                     Al confirmar, muestra tu vale al comercio para que pueda cobrarlo cuando vuelva la señal.
                   </p>

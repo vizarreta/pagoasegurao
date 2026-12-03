@@ -84,6 +84,11 @@ describe('Compact QR encoding and offline Ed25519 voucher verification', () => {
     const signedCharge = encodeSignedQRA(merchantKp, amount);
     assert.equal(decodeQRA(signedCharge)?.maxOfflineExposure, 500_000_000n);
     assert.equal(decodeQRA(signedCharge)?.amount, amount);
+    const namedCharge = encodeSignedQRA(merchantKp, amount, 'Bodega Rosa');
+    assert.equal(decodeQRA(namedCharge)?.merchantName, 'Bodega Rosa');
+    assert.equal(decodeQRA(namedCharge)?.amount, amount);
+    const changedName = namedCharge[81] === 'A' ? 'B' : 'A';
+    assert.equal(decodeQRA(namedCharge.slice(0, 81) + changedName + namedCharge.slice(82)), null);
     const changedCharacter = signedCharge[60] === 'A' ? 'B' : 'A';
     assert.equal(decodeQRA(signedCharge.slice(0, 60) + changedCharacter + signedCharge.slice(61)), null);
 

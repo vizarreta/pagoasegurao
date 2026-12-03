@@ -34,6 +34,7 @@ export interface Voucher {
   error?: string;
   txHash?: string;
   submissionStarted?: boolean;
+  submissionExpiresAt?: number;
   createdAt: number;
 }
 
@@ -221,9 +222,10 @@ export async function hasMerchantVoucher(signer: string, nonce: string): Promise
 export async function updateMerchantVoucherStatus(
   id: string,
   status: VoucherRecord['status'],
-  txHash?: string,
+  txHash?: string | null,
   error?: string,
-  submissionStarted?: boolean
+  submissionStarted?: boolean,
+  submissionExpiresAt?: number
 ): Promise<void> {
   const db = await getDb();
   const tx = db.transaction('merchant_vouchers', 'readwrite');
@@ -231,12 +233,27 @@ export async function updateMerchantVoucherStatus(
   if (v && v.status !== 'liquidado') {
     // Only a definitive rejection may be reset for another submission.
     if (v.status === 'rechazado' && status === 'pendiente') {
+      const queue = await tx.store.getAll();
+      const { projectedTotalStroops } = evaluateClientExposure(
+        v.signer, BigInt(v.amount), queue.filter((item) => item.merchant === v.merchant)
+      );
+      if (projectedTotalStroops > MERCHANT_EXPOSURE_LIMIT) {
+        await tx.done;
+        throw new Error('Reintentar este vale supera el límite de S/ 50 del comercio.');
+      }
       delete v.txHash;
       delete v.submissionStarted;
+      delete v.submissionExpiresAt;
     }
     if (submissionStarted) v.submissionStarted = true;
     v.status = status;
-    if (txHash) v.txHash = txHash;
+    if (txHash === null) {
+      delete v.txHash;
+      delete v.submissionExpiresAt;
+    } else if (txHash) {
+      v.txHash = txHash;
+      if (submissionExpiresAt !== undefined) v.submissionExpiresAt = submissionExpiresAt;
+    }
     v.error = error;
     await tx.store.put(v, id);
   }
