@@ -139,7 +139,7 @@ export default defineConfig({
         short_name: 'PagoAsegurao',
         description: 'Pagos sin internet sobre Stellar testnet con bóvedas Soroban',
         theme_color: '#31014B',
-        background_color: '#31014B',
+        background_color: '#FFFFFF',
         display: 'standalone',
         start_url: '/',
         icons: [

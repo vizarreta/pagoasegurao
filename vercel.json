@@ -8,7 +8,7 @@
       "destination": "/api/vault?signer=:signer"
     },
     {
-      "source": "/((?!api/|assets/|deployments/|sw\\.js|workbox-|manifest\\.webmanifest|registerSW\\.js|pwa-|favicon|logo|apple-touch-icon).*)",
+      "source": "/((?!api/|assets/|deployments/|sw\\.js|workbox-|manifest\\.webmanifest|registerSW\\.js|pwa-|favicon|logo|apple-touch-icon|pagoasegurao-brand).*)",
       "destination": "/index.html"
     }
   ],

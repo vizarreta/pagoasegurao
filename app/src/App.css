@@ -9,9 +9,9 @@
 
   --primary: #31014B;
   --primary-hover: #4B0A73;
-  --primary-light: #F6EEFF;
+  --primary-light: #FFFFFF;
   --secondary: #4B3561;
-  --bg: #FAF6FF;
+  --bg: #FFFFFF;
   --card-bg: #FFFFFF;
   --text: #1E0430;
   --text-muted: #553C6B;
@@ -30,9 +30,9 @@
   font-family: var(--font-family);
 }
 
+html,
 body {
-  background: linear-gradient(180deg, var(--brand-purple-dark) 0%, var(--brand-purple) 100%);
-  background-attachment: fixed;
+  background-color: #FFFFFF;
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
@@ -43,8 +43,8 @@ body {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
-  box-shadow: 0 0 36px rgba(0, 252, 255, 0.16);
+  background: #FFFFFF;
+  box-shadow: 0 0 24px rgba(15, 23, 42, 0.07);
   overflow-wrap: anywhere;
 }
 
@@ -840,13 +840,13 @@ body {
   text-align: center;
   padding: 14px;
   font-size: 0.76rem;
-  background: var(--brand-purple);
-  color: #EAD8FF;
-  border-top: 2px solid var(--brand-cyan);
+  background: #FFFFFF;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
 }
 
 .app-footer .link-explorer {
-  color: var(--brand-cyan);
+  color: var(--brand-purple);
 }
 
 .spin {
