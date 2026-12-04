@@ -65,6 +65,9 @@ Todos los contratos y transacciones están desplegados y verificables en **Stell
 | **Tx `redeem` patrocinado (`S/ 15.00`)** | `5a821132...cfcfa9144` | [Ver transacción](https://stellar.expert/explorer/testnet/tx/5a8211322cfae48ed1a68b12dc8002a5cb8bc7cae97e8ca3f66b19ccfcfa9144) |
 | **Tx `top_up` (`+S/ 15.00`)** | `c536e39d...1f035ecc` | [Ver transacción](https://stellar.expert/explorer/testnet/tx/c536e39d3e7fe315ed020319f17f0b04ff36460427d999ffdd31393e1f035ecc) |
 | **Tx `close_vault` (reembolso `S/ 80.00`)** | `424447e8...2573737` | [Ver transacción](https://stellar.expert/explorer/testnet/tx/424447e88907b55f44e5e2f6a0989462547f3a6585f7218b6a434c1842573737) |
+| **Usuario Demo `GUSTAVO` (Bóveda `S/ 100`)** | `GAUFX5RYTKYY4BLNGQADHVXGP5NAJRJ2EF2WQT5O2XORF2GAZWESTIWT` | [Ver cuenta](https://stellar.expert/explorer/testnet/account/GAUFX5RYTKYY4BLNGQADHVXGP5NAJRJ2EF2WQT5O2XORF2GAZWESTIWT) |
+| **Usuario Demo `CARLOS` (Bóveda `S/ 100`)** | `GBFAXKESSKU5YIRYX7JMXNEXIFIKHD7RLOUBBKTJTKMJJM4AJJTXGZ3Z` | [Ver cuenta](https://stellar.expert/explorer/testnet/account/GBFAXKESSKU5YIRYX7JMXNEXIFIKHD7RLOUBBKTJTKMJJM4AJJTXGZ3Z) |
+| **Comercio Demo `TIENDA PRUEBA`** | `GDKOQP7XNUONSWZRMGWXGPY4OZHXEIKKIBNWFNCJ45U4VHKNZQR2N7ND` | [Ver cuenta](https://stellar.expert/explorer/testnet/account/GDKOQP7XNUONSWZRMGWXGPY4OZHXEIKKIBNWFNCJ45U4VHKNZQR2N7ND) |
 
 Todos los IDs públicos y hashes están registrados en [`deployments/testnet.json`](deployments/testnet.json).
 

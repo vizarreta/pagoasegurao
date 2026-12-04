@@ -5,6 +5,8 @@ import { evaluateClientExposure, MERCHANT_EXPOSURE_LIMIT } from './voucher';
 export interface KeyRecord {
   publicKey: string;
   secretKey: string;
+  profileId?: string;
+  profileName?: string;
 }
 
 export interface VaultRecord {
@@ -12,6 +14,7 @@ export interface VaultRecord {
   owner: string;
   balance: string;
   onChainBalance?: string;
+  initialBalance?: string;
   expiresAt: number;
   maxPerVoucher: string;
   openTxHash?: string;
@@ -25,6 +28,7 @@ export interface Voucher {
   id: string;
   signer: string;
   merchant: string;
+  merchantName?: string;
   amount: string;
   nonce: string;
   expiry: string;
@@ -143,6 +147,44 @@ export async function getVault(key: string): Promise<VaultRecord | undefined> {
 export async function deleteVault(key: string): Promise<void> {
   const db = await getDb();
   await db.delete('vault', key);
+}
+
+export async function saveProfileKeys(profileId: string, record: KeyRecord): Promise<void> {
+  const db = await getDb();
+  await db.put('keys', record, `profile:${profileId}`);
+}
+
+export async function getProfileKeys(profileId: string): Promise<KeyRecord | undefined> {
+  const db = await getDb();
+  return db.get('keys', `profile:${profileId}`);
+}
+
+export async function saveVaultForSigner(signer: string, record: VaultRecord): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction('vault', 'readwrite');
+  await tx.store.put(record, `client_vault:${signer}`);
+  await tx.store.put(record, 'client_vault');
+  await tx.done;
+}
+
+export async function getVaultForSigner(signer: string): Promise<VaultRecord | undefined> {
+  const db = await getDb();
+  const specific = await db.get('vault', `client_vault:${signer}`);
+  if (specific) return specific;
+  const legacy = await db.get('vault', 'client_vault');
+  if (legacy && legacy.signer === signer) return legacy;
+  return undefined;
+}
+
+export async function deleteVaultForSigner(signer: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction('vault', 'readwrite');
+  await tx.store.delete(`client_vault:${signer}`);
+  const legacy = await tx.store.get('client_vault');
+  if (legacy && legacy.signer === signer) {
+    await tx.store.delete('client_vault');
+  }
+  await tx.done;
 }
 
 export async function saveClientVoucher(record: VoucherRecord): Promise<void> {

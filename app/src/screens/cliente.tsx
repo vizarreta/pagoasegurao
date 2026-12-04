@@ -14,6 +14,11 @@ import {
   closeVaultOnChain,
   fetchVaultFromRelayer,
   checkVoucherRedeemedOnChain,
+  fetchDemoProfilesFromServer,
+  registerRuntimeActorName,
+  resolveKnownActorName,
+  formatActorDisplay,
+  getKnownInitialVaultStroops,
   parseAmountToStroops,
   formatStroops,
   formatSoles,
@@ -21,9 +26,11 @@ import {
 import {
   saveKeys,
   getKeys,
-  saveVault,
-  getVault,
-  deleteVault,
+  saveProfileKeys,
+  getProfileKeys,
+  saveVaultForSigner,
+  getVaultForSigner,
+  deleteVaultForSigner,
   saveClientVoucher,
   getClientVouchers,
   updateClientVoucherStatus,
@@ -31,6 +38,7 @@ import {
   VaultRecord,
   VoucherRecord,
 } from '../lib/storage';
+import { computeClientVaultAccounting } from '../lib/accounting';
 import { generateNonce } from '../lib/qr';
 import { decodeQRA, encodeQRB, evaluateClientExposure, QRAPayload } from '../lib/voucher';
 const QRScanner = lazy(() =>
@@ -52,6 +60,7 @@ import {
   Check,
   ExternalLink,
   PlusCircle,
+  UserCheck,
   X,
 } from 'lucide-react';
 
@@ -63,26 +72,6 @@ interface StatusAlert {
   txHash?: string;
 }
 
-function computeAvailableVaultBalance(
-  vault: VaultRecord,
-  vouchers: VoucherRecord[]
-): bigint {
-  if (vault.onChainBalance !== undefined) {
-    const base = BigInt(vault.onChainBalance);
-    const activeHold = vouchers
-      .filter(
-        (v) =>
-          v.signer === vault.signer &&
-          v.status === 'pendiente' &&
-          Number(v.expiry) <= vault.expiresAt &&
-          (!vault.openedAt || v.createdAt >= vault.openedAt)
-      )
-      .reduce((acc, v) => acc + BigInt(v.amount), 0n);
-    return base > activeHold ? base - activeHold : 0n;
-  }
-  return BigInt(vault.balance);
-}
-
 export default function ClienteScreen() {
   const [keyRecord, setKeyRecord] = useState<KeyRecord | null>(null);
   const [vaultRecord, setVaultRecord] = useState<VaultRecord | null>(null);
@@ -92,7 +81,7 @@ export default function ClienteScreen() {
   // Vault open form (Peruvian Soles — tPEN)
   const [vaultAmount, setVaultAmount] = useState<string>('100');
   const [vaultDurationSec, setVaultDurationSec] = useState<string>('259200'); // 3 days default
-  const [maxPerVoucher, setMaxPerVoucher] = useState<string>('30');
+  const [maxPerVoucher, setMaxPerVoucher] = useState<string>('50');
 
   // Top-up form
   const [showTopUp, setShowTopUp] = useState<boolean>(false);
@@ -115,62 +104,92 @@ export default function ClienteScreen() {
   const syncFromChain = useCallback(async (pubKey: string, silent = false) => {
     if (!silent) setBusyAction('sync');
     try {
-      const remote = await fetchVaultFromRelayer(pubKey);
-      setBalances(remote.balances);
-      const localVault = await getVault('client_vault');
+      const localVault = await getVaultForSigner(pubKey);
       const allVouchers = await getClientVouchers();
-
-      // A device-clock estimate must never permanently reject a pending voucher.
       const pendingForSigner = allVouchers.filter((v) => v.signer === pubKey && v.status === 'pendiente');
+      const pendingNonces = pendingForSigner.map((v) => v.nonce);
+
+      const remote = await fetchVaultFromRelayer(pubKey, pendingNonces);
+      setBalances(remote.balances);
+
+      const redeemedSet = new Set(remote.redeemedNonces || []);
+      const unredeemedSet = new Set(remote.unredeemedNonces || []);
+
+      // Reconcile pending vouchers atomically using server snapshot (with direct RPC fallback if needed)
       if (pendingForSigner.length > 0) {
         await Promise.all(
           pendingForSigner.map(async (v) => {
-            const redeemed = await checkVoucherRedeemedOnChain(pubKey, v.nonce);
-            if (redeemed === true) {
+            if (redeemedSet.has(v.nonce)) {
               await updateClientVoucherStatus(v.id, 'liquidado');
-            } else if (!remote.exists && redeemed === false) {
+              return;
+            }
+            if (!remote.exists && unredeemedSet.has(v.nonce)) {
               await updateClientVoucherStatus(v.id, 'rechazado', undefined, 'Bóveda cerrada');
+              return;
+            }
+            if (remote.redeemedNonces === undefined) {
+              const redeemed = await checkVoucherRedeemedOnChain(pubKey, v.nonce);
+              if (redeemed === true) {
+                await updateClientVoucherStatus(v.id, 'liquidado');
+              } else if (!remote.exists && redeemed === false) {
+                await updateClientVoucherStatus(v.id, 'rechazado', undefined, 'Bóveda cerrada');
+              }
             }
           })
         );
       }
 
-      const freshVouchers = (await getClientVouchers()).sort((a, b) => b.createdAt - a.createdAt);
-      setHistory(freshVouchers);
+      const freshForSigner = (await getClientVouchers())
+        .filter((v) => v.signer === pubKey)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      setHistory(freshForSigner);
 
       if (remote.exists && remote.vault) {
+        const knownDemoInit = getKnownInitialVaultStroops(pubKey);
+        const sameVaultEpoch = Boolean(localVault && localVault.expiresAt === remote.vault.expiresAt);
+        const preservedInit =
+          sameVaultEpoch && localVault?.initialBalance
+            ? localVault.initialBalance
+            : knownDemoInit
+            ? knownDemoInit.toString()
+            : remote.vault.balance;
+
         const mergedBase: VaultRecord = {
           signer: pubKey,
           owner: remote.vault.owner,
           balance: remote.vault.balance,
           onChainBalance: remote.vault.balance,
+          initialBalance: preservedInit,
           expiresAt: remote.vault.expiresAt,
           maxPerVoucher: remote.vault.maxPerVoucher,
-          openTxHash: localVault?.openTxHash,
-          openedAt: localVault && localVault.expiresAt === remote.vault.expiresAt ? localVault.openedAt : undefined,
+          openTxHash: sameVaultEpoch ? localVault?.openTxHash : undefined,
+          openedAt: sameVaultEpoch ? localVault?.openedAt : undefined,
           lastSyncedAt: remote.syncedAt,
         };
-        const effectiveBalance = computeAvailableVaultBalance(mergedBase, freshVouchers);
+        const acct = computeClientVaultAccounting(mergedBase, freshForSigner, knownDemoInit);
         const merged: VaultRecord = {
           ...mergedBase,
-          balance: effectiveBalance.toString(),
+          balance: acct.availableStroops.toString(),
+          initialBalance: acct.initialBudgetStroops.toString(),
         };
-        await saveVault('client_vault', merged);
+        await saveVaultForSigner(pubKey, merged);
         setVaultRecord(merged);
       } else {
         if (localVault) {
-          await deleteVault('client_vault');
+          await deleteVaultForSigner(pubKey);
           setVaultRecord(null);
         }
       }
       if (!silent) {
-        setStatusMsg({ type: 'ok', text: 'Estado sincronizado con Stellar Testnet.' });
+        setStatusMsg({ type: 'ok', text: 'Saldos y vales sincronizados con Stellar Testnet.' });
       }
     } catch (err: unknown) {
       try {
         const bal = await fetchAccountBalances(pubKey);
         setBalances(bal);
-      } catch {}
+      } catch {
+        // Offline — retain local cached state
+      }
       if (!silent) {
         setStatusMsg({
           type: 'warning',
@@ -182,29 +201,55 @@ export default function ClienteScreen() {
     }
   }, []);
 
+  const activateLoadedRecord = useCallback(
+    async (record: KeyRecord, welcomeText?: string) => {
+      if (record.profileName) {
+        registerRuntimeActorName(record.publicKey, record.profileName);
+      }
+      await saveKeys('client', record);
+      if (record.profileId) {
+        await saveProfileKeys(record.profileId, record);
+      }
+      setKeyRecord(record);
+      setStep('boveda');
+      setScannedQRA(null);
+      setGeneratedQRB('');
+
+      const savedVault = await getVaultForSigner(record.publicKey);
+      setVaultRecord(savedVault || null);
+      const signerVouchers = (await getClientVouchers())
+        .filter((v) => v.signer === record.publicKey)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      setHistory(signerVouchers);
+
+      if (welcomeText) {
+        setStatusMsg({ type: 'ok', text: welcomeText });
+      }
+
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        await syncFromChain(record.publicKey, true);
+      }
+    },
+    [syncFromChain]
+  );
+
   const loadLocalState = useCallback(async () => {
     try {
       const savedKey = await getKeys('client');
       if (savedKey) {
-        setKeyRecord(savedKey);
-        setStep('boveda');
-        const savedVault = await getVault('client_vault');
-        if (savedVault) {
-          setVaultRecord(savedVault);
+        if (!savedKey.profileName) {
+          const known = resolveKnownActorName(savedKey.publicKey);
+          if (known) savedKey.profileName = known;
         }
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          syncFromChain(savedKey.publicKey, true);
-        }
+        await activateLoadedRecord(savedKey);
       }
-      const allVouchers = await getClientVouchers();
-      setHistory(allVouchers.sort((a, b) => b.createdAt - a.createdAt));
     } catch (e) {
       console.error('Error loading client state', e);
     }
-  }, [syncFromChain]);
+  }, [activateLoadedRecord]);
 
   useEffect(() => {
-    loadLocalState();
+    void loadLocalState();
   }, [loadLocalState]);
 
   useEffect(() => {
@@ -218,12 +263,98 @@ export default function ClienteScreen() {
   useEffect(() => {
     const handleOnline = () => {
       if (keyRecord) {
-        syncFromChain(keyRecord.publicKey, true);
+        void syncFromChain(keyRecord.publicKey, true);
       }
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, [keyRecord, syncFromChain]);
+
+  // Auto-reconcile pending vouchers while online so client sees store settlement live
+  const hasPendingVouchers = history.some((v) => v.status === 'pendiente');
+  useEffect(() => {
+    if (!keyRecord || !hasPendingVouchers) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const interval = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void syncFromChain(keyRecord.publicKey, true);
+      }
+    }, 6000);
+    return () => clearInterval(interval);
+  }, [keyRecord, hasPendingVouchers, syncFromChain]);
+
+  const handleSelectDemoProfile = async (profileId: 'gustavo' | 'carlos') => {
+    const displayLabel = profileId === 'gustavo' ? 'GUSTAVO' : 'CARLOS';
+    setBusyAction(`profile-${profileId}`);
+    setStatusMsg(null);
+    try {
+      let record: KeyRecord | undefined;
+
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        try {
+          const remoteProfiles = await fetchDemoProfilesFromServer();
+          const remote = remoteProfiles[profileId];
+          if (remote) {
+            record = {
+              publicKey: remote.publicKey,
+              secretKey: remote.secretKey,
+              profileId,
+              profileName: remote.name,
+            };
+          }
+        } catch {
+          // Fallback to IndexedDB cache if offline/local
+        }
+      }
+
+      if (!record) {
+        record = await getProfileKeys(profileId);
+      }
+
+      if (!record) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setStatusMsg({
+            type: 'error',
+            text: `Conéctate una vez a internet para descargar la cuenta de ${displayLabel} en este celular.`,
+          });
+          return;
+        }
+        const kp = randomKeypair();
+        record = {
+          publicKey: kp.publicKey(),
+          secretKey: kp.secret(),
+          profileId,
+          profileName: displayLabel,
+        };
+      }
+
+      setBalances(null);
+      await activateLoadedRecord(
+        record,
+        `Sesión activa como ${displayLabel}. Tu saldo offline está listo para usar.`
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCrearCuenta = async () => {
+    const cachedCustom = await getProfileKeys('custom_client');
+    const kp = cachedCustom ? null : randomKeypair();
+    const record: KeyRecord = cachedCustom || {
+      publicKey: kp!.publicKey(),
+      secretKey: kp!.secret(),
+      profileId: 'custom_client',
+      profileName: 'Cuenta personal',
+    };
+    setBalances({ exists: false, xlm: '0', balance: '0', hasTrustline: false });
+    await activateLoadedRecord(
+      record,
+      cachedCustom
+        ? 'Cuenta personal cargada en este celular.'
+        : 'Cuenta nueva creada en este celular. Actívala en línea para recibir S/ 200.00 de prueba.'
+    );
+  };
 
   const handleCopy = async (text: string, id: string) => {
     try {
@@ -233,22 +364,6 @@ export default function ClienteScreen() {
     } catch {
       setStatusMsg({ type: 'info', text: 'Copia manualmente el código mostrado.' });
     }
-  };
-
-  const handleCrearCuenta = async () => {
-    const kp = randomKeypair();
-    const record: KeyRecord = {
-      publicKey: kp.publicKey(),
-      secretKey: kp.secret(),
-    };
-    await saveKeys('client', record);
-    setKeyRecord(record);
-    setBalances({ exists: false, xlm: '0', balance: '0', hasTrustline: false });
-    setStep('boveda');
-    setStatusMsg({
-      type: 'ok',
-      text: 'Cuenta creada en este celular. Ahora actívala en línea para recibir S/ 200.00 de prueba.',
-    });
   };
 
   const handleActivarYFaucet = async () => {
@@ -323,13 +438,14 @@ export default function ClienteScreen() {
         owner: keyRecord.publicKey,
         balance: units.toString(),
         onChainBalance: units.toString(),
+        initialBalance: units.toString(),
         expiresAt,
         maxPerVoucher: maxUnits.toString(),
         openTxHash: txHash,
         openedAt: Date.now(),
         lastSyncedAt: Date.now(),
       };
-      await saveVault('client_vault', vRecord);
+      await saveVaultForSigner(keyRecord.publicKey, vRecord);
       setVaultRecord(vRecord);
 
       const freshBal = await fetchAccountBalances(keyRecord.publicKey);
@@ -368,22 +484,22 @@ export default function ClienteScreen() {
     try {
       const kp = keypairFromSecret(keyRecord.secretKey);
       const txHash = await topUpVaultOnChain(kp, units);
-      const currentOnChain = BigInt(vaultRecord.onChainBalance ?? vaultRecord.balance);
-      const newOnChain = currentOnChain + units;
+      const knownInit = getKnownInitialVaultStroops(keyRecord.publicKey);
+      const prevAcct = computeClientVaultAccounting(vaultRecord, history, knownInit);
+      const newOnChain = prevAcct.onChainStroops + units;
+      const newInitial = prevAcct.initialBudgetStroops + units;
       const baseUpdated: VaultRecord = {
         ...vaultRecord,
         onChainBalance: newOnChain.toString(),
+        initialBalance: newInitial.toString(),
         lastSyncedAt: Date.now(),
       };
-      const updatedBalance = computeAvailableVaultBalance(
-        baseUpdated,
-        history
-      );
+      const nextAcct = computeClientVaultAccounting(baseUpdated, history, knownInit);
       const updatedVault: VaultRecord = {
         ...baseUpdated,
-        balance: updatedBalance.toString(),
+        balance: nextAcct.availableStroops.toString(),
       };
-      await saveVault('client_vault', updatedVault);
+      await saveVaultForSigner(keyRecord.publicKey, updatedVault);
       setVaultRecord(updatedVault);
       setShowTopUp(false);
       const freshBal = await fetchAccountBalances(keyRecord.publicKey);
@@ -415,7 +531,7 @@ export default function ClienteScreen() {
     try {
       const kp = keypairFromSecret(keyRecord.secretKey);
       const txHash = await closeVaultOnChain(kp);
-      await deleteVault('client_vault');
+      await deleteVaultForSigner(keyRecord.publicKey);
       setVaultRecord(null);
       const pendingVouchers = (await getClientVouchers()).filter(
         (v) => v.signer === keyRecord.publicKey && v.status === 'pendiente'
@@ -423,7 +539,9 @@ export default function ClienteScreen() {
       for (const pv of pendingVouchers) {
         await updateClientVoucherStatus(pv.id, 'rechazado', undefined, 'Bóveda cerrada');
       }
-      const updatedHistory = (await getClientVouchers()).sort((a, b) => b.createdAt - a.createdAt);
+      const updatedHistory = (await getClientVouchers())
+        .filter((v) => v.signer === keyRecord.publicKey)
+        .sort((a, b) => b.createdAt - a.createdAt);
       setHistory(updatedHistory);
       const freshBal = await fetchAccountBalances(keyRecord.publicKey);
       setBalances(freshBal);
@@ -464,7 +582,12 @@ export default function ClienteScreen() {
       return;
     }
 
-    const currentBalance = computeAvailableVaultBalance(vaultRecord, history);
+    const currentAcct = computeClientVaultAccounting(
+      vaultRecord,
+      history,
+      getKnownInitialVaultStroops(vaultRecord.signer)
+    );
+    const currentBalance = currentAcct.availableStroops;
     const maxAllowed = BigInt(vaultRecord.maxPerVoucher);
 
     if (payload.amount <= 0n) {
@@ -504,27 +627,31 @@ export default function ClienteScreen() {
 
       // Avoid any local nonce reuse
       const existingVouchers = await getClientVouchers();
+      const myVouchers = existingVouchers.filter((v) => v.signer === keyRecord.publicKey);
       if (expiry <= BigInt(Math.floor(Date.now() / 1000))) {
         throw new Error('Tu bóveda ya venció.');
       }
-      const currentAvailable = computeAvailableVaultBalance(vaultRecord, existingVouchers);
+      const knownInit = getKnownInitialVaultStroops(keyRecord.publicKey);
+      const currentAvailable = computeClientVaultAccounting(vaultRecord, myVouchers, knownInit).availableStroops;
       if (scannedQRA.amount > currentAvailable) {
-        throw new Error(`Solo te quedan ${formatSoles(currentAvailable > 0n ? currentAvailable : 0n)} disponibles sin señal. Ajusta el monto o usa otro método de pago.`);
+        throw new Error(
+          `Solo te quedan ${formatSoles(currentAvailable > 0n ? currentAvailable : 0n)} disponibles sin señal. Ajusta el monto o usa otro método de pago.`
+        );
       }
       if (scannedQRA.maxOfflineExposure !== undefined) {
         const { priorPendingStroops, projectedTotalStroops } = evaluateClientExposure(
           keyRecord.publicKey,
           scannedQRA.amount,
-          existingVouchers.filter((record) => record.merchant === scannedQRA.merchantAddress)
+          myVouchers.filter((record) => record.merchant === scannedQRA.merchantAddress)
         );
         if (projectedTotalStroops > scannedQRA.maxOfflineExposure) {
           const remaining = scannedQRA.maxOfflineExposure - priorPendingStroops;
-          throw new Error(`Este comercio solo puede aceptar ${formatSoles(remaining > 0n ? remaining : 0n)} más en vales pendientes. Ajusta el monto o usa otro método de pago.`);
+          throw new Error(
+            `Este comercio solo puede aceptar ${formatSoles(remaining > 0n ? remaining : 0n)} más en vales pendientes. Ajusta el monto o usa otro método de pago.`
+          );
         }
       }
-      const usedNonces = new Set(
-        existingVouchers.filter((v) => v.signer === keyRecord.publicKey).map((v) => v.nonce)
-      );
+      const usedNonces = new Set(myVouchers.map((v) => v.nonce));
       let uniqueNonce = generateNonce();
       while (usedNonces.has(uniqueNonce.toString())) {
         uniqueNonce = generateNonce();
@@ -539,10 +666,14 @@ export default function ClienteScreen() {
         uniqueNonce
       );
 
+      const resolvedRecipientName =
+        scannedQRA.merchantName || resolveKnownActorName(scannedQRA.merchantAddress) || undefined;
+
       const vRecord: VoucherRecord = {
-        id: `client-voucher-${voucher.nonce}`,
+        id: `client-voucher-${voucher.signer.slice(0, 6)}-${voucher.nonce}`,
         signer: voucher.signer,
         merchant: voucher.merchant,
+        merchantName: resolvedRecipientName,
         amount: voucher.amount,
         nonce: voucher.nonce,
         expiry: voucher.expiry,
@@ -552,18 +683,21 @@ export default function ClienteScreen() {
         createdAt: Date.now(),
       };
       await saveClientVoucher(vRecord);
-      const nextVouchers = [vRecord, ...existingVouchers].sort((a, b) => b.createdAt - a.createdAt);
-      setHistory(nextVouchers);
+      const nextMyVouchers = [vRecord, ...myVouchers].sort((a, b) => b.createdAt - a.createdAt);
+      setHistory(nextMyVouchers);
 
-      const currentBalance = BigInt(vaultRecord.balance);
+      const nextAcct = computeClientVaultAccounting(vaultRecord, nextMyVouchers, knownInit);
+      const fallbackDeducted =
+        BigInt(vaultRecord.balance) > scannedQRA.amount ? BigInt(vaultRecord.balance) - scannedQRA.amount : 0n;
       const newBalance =
-        vaultRecord.onChainBalance !== undefined
-          ? computeAvailableVaultBalance(vaultRecord, nextVouchers)
-          : currentBalance > scannedQRA.amount
-          ? currentBalance - scannedQRA.amount
-          : 0n;
-      const updatedVault: VaultRecord = { ...vaultRecord, balance: newBalance.toString() };
-      await saveVault('client_vault', updatedVault);
+        vaultRecord.onChainBalance !== undefined ? nextAcct.availableStroops : fallbackDeducted;
+
+      const updatedVault: VaultRecord = {
+        ...vaultRecord,
+        balance: newBalance.toString(),
+        initialBalance: nextAcct.initialBudgetStroops.toString(),
+      };
+      await saveVaultForSigner(keyRecord.publicKey, updatedVault);
       setVaultRecord(updatedVault);
 
       setGeneratedQRB(qrString);
@@ -572,10 +706,13 @@ export default function ClienteScreen() {
       setStep('show_qrb');
       setStatusMsg({
         type: 'ok',
-        text: 'Vale firmado offline con Ed25519. Muéstraselo al comercio para que lo escanee.',
+        text: `Se descontaron ${formatSoles(scannedQRA.amount)} de tu saldo disponible. Muestra este QR a ${resolvedRecipientName || 'la tienda'}.`,
       });
     } catch (err: unknown) {
-      setStatusMsg({ type: 'error', text: `Error al firmar vale: ${err instanceof Error ? err.message : 'Inténtalo nuevamente'}` });
+      setStatusMsg({
+        type: 'error',
+        text: `Error al firmar vale: ${err instanceof Error ? err.message : 'Inténtalo nuevamente'}`,
+      });
     } finally {
       signing.current = false;
     }
@@ -583,10 +720,20 @@ export default function ClienteScreen() {
 
   const isVaultExpired = vaultRecord ? nowSec >= vaultRecord.expiresAt : false;
   const secondsUntilExpiry = vaultRecord ? Math.max(0, vaultRecord.expiresAt - nowSec) : 0;
-  const walletBalanceStroops = balances?.balance ? (parseAmountToStroops(balances.balance) ?? 0n) : 0n;
-  const spendableVaultBalance = vaultRecord
-    ? computeAvailableVaultBalance(vaultRecord, history)
-    : 0n;
+  const walletBalanceStroops = balances?.balance ? parseAmountToStroops(balances.balance) ?? 0n : 0n;
+
+  const accounting = vaultRecord
+    ? computeClientVaultAccounting(
+        vaultRecord,
+        history,
+        getKnownInitialVaultStroops(vaultRecord.signer)
+      )
+    : null;
+  const spendableVaultBalance = accounting ? accounting.availableStroops : 0n;
+  const activeProfileLabel =
+    keyRecord?.profileName ||
+    (keyRecord ? resolveKnownActorName(keyRecord.publicKey) : null) ||
+    'Cuenta Cliente';
 
   return (
     <div className="cliente-container">
@@ -623,21 +770,58 @@ export default function ClienteScreen() {
         </div>
       )}
 
-      {/* Screen 1: Create local device account */}
+      {/* Screen 1: Select demo user (GUSTAVO / CARLOS) or create device account */}
       {!keyRecord && (
         <div className="card">
           <div className="card-header">
             <Wallet className="icon-main" />
-            <h2>Bienvenido a PagoAsegurao</h2>
+            <h2>Elige tu cuenta de usuario</h2>
             <p>
-              Prepara saldo de prueba mientras tengas internet. Para pagar sin señal, escanea el QR del comercio y muéstrale tu vale.
+              Selecciona <strong>GUSTAVO</strong> o <strong>CARLOS</strong> en cada celular (cuentas ya listas con Soles
+              apartados en Stellar Testnet) o crea una cuenta nueva.
             </p>
           </div>
-          <button className="btn btn-primary btn-block" onClick={handleCrearCuenta}>
-            Crear cuenta en este celular
-          </button>
+
+          <div className="profile-selector-grid">
+            <button
+              type="button"
+              className="profile-btn"
+              disabled={busyAction !== null}
+              onClick={() => void handleSelectDemoProfile('gustavo')}
+            >
+              <span className="profile-btn-meta">
+                <span>👤 Entrar como GUSTAVO</span>
+                <span className="profile-btn-sub">Usuario pre-activado con bóveda lista en Soles (S/)</span>
+              </span>
+              <ArrowRight size={18} />
+            </button>
+
+            <button
+              type="button"
+              className="profile-btn"
+              disabled={busyAction !== null}
+              onClick={() => void handleSelectDemoProfile('carlos')}
+            >
+              <span className="profile-btn-meta">
+                <span>👤 Entrar como CARLOS</span>
+                <span className="profile-btn-sub">Usuario pre-activado con bóveda lista en Soles (S/)</span>
+              </span>
+              <ArrowRight size={18} />
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-block"
+              disabled={busyAction !== null}
+              onClick={() => void handleCrearCuenta()}
+            >
+              Crear otra cuenta nueva en este celular
+            </button>
+          </div>
+
           <p className="disclaimer-note">
-            Solo Stellar Testnet · Soles de prueba (tPEN) sin valor económico · Clave de demo guardada en este navegador.
+            Solo Stellar Testnet · Soles de prueba (tPEN) sin valor económico · Una vez elegida tu cuenta queda guardada
+            para funcionar en Modo Avión.
           </p>
         </div>
       )}
@@ -645,18 +829,48 @@ export default function ClienteScreen() {
       {/* Active client dashboard */}
       {keyRecord && (
         <>
-          {/* Wallet & Testnet Account Card */}
+          {/* Wallet & Profile Switcher Card */}
           <div className="card account-bar-card">
+            <div className="profile-switcher-bar" role="group" aria-label="Cambiar usuario de prueba">
+              <span className="profile-switcher-label">Usuario:</span>
+              <button
+                type="button"
+                className={`profile-pill ${activeProfileLabel === 'GUSTAVO' ? 'active' : ''}`}
+                disabled={busyAction !== null}
+                onClick={() => void handleSelectDemoProfile('gustavo')}
+              >
+                GUSTAVO
+              </button>
+              <button
+                type="button"
+                className={`profile-pill ${activeProfileLabel === 'CARLOS' ? 'active' : ''}`}
+                disabled={busyAction !== null}
+                onClick={() => void handleSelectDemoProfile('carlos')}
+              >
+                CARLOS
+              </button>
+              <button
+                type="button"
+                className={`profile-pill ${
+                  activeProfileLabel !== 'GUSTAVO' && activeProfileLabel !== 'CARLOS' ? 'active' : ''
+                }`}
+                disabled={busyAction !== null}
+                onClick={() => void handleCrearCuenta()}
+              >
+                Otra cuenta
+              </button>
+            </div>
+
             <div className="vault-header">
               <span className="badge">
-                <Wallet size={14} /> Cuenta Cliente
+                <UserCheck size={14} /> {activeProfileLabel}
               </span>
               <div className="address-actions">
                 <button
                   type="button"
                   className="btn-chip"
-                  aria-label={`Copiar dirección del cliente ${keyRecord.publicKey.slice(0, 6)}…${keyRecord.publicKey.slice(-4)}`}
-                  onClick={() => handleCopy(keyRecord.publicKey, 'client-addr')}
+                  aria-label={`Copiar dirección de ${activeProfileLabel}`}
+                  onClick={() => void handleCopy(keyRecord.publicKey, 'client-addr')}
                   title={keyRecord.publicKey}
                 >
                   {keyRecord.publicKey.slice(0, 6)}...{keyRecord.publicKey.slice(-4)}
@@ -680,15 +894,15 @@ export default function ClienteScreen() {
 
             <div className="wallet-balance-row">
               <div>
-                <span className="stat-label">Saldo disponible para preparar</span>
+                <span className="stat-label">Saldo libre en billetera (fuera de bóveda)</span>
                 <span className="wallet-balance-val">
-                  {balances ? formatSoles(parseAmountToStroops(balances.balance) ?? 0n) : '—'} <small>tPEN</small>
+                  {balances ? formatSoles(walletBalanceStroops) : '—'} <small>tPEN</small>
                 </span>
               </div>
               <div className="wallet-btn-col">
                 <button
                   className="btn btn-secondary btn-sm"
-                  onClick={handleActivarYFaucet}
+                  onClick={() => void handleActivarYFaucet()}
                   disabled={busyAction !== null}
                 >
                   <RefreshCw size={14} className={busyAction === 'faucet' ? 'spin' : ''} />
@@ -696,7 +910,7 @@ export default function ClienteScreen() {
                 </button>
                 <button
                   className="btn btn-ghost btn-sm"
-                  onClick={() => syncFromChain(keyRecord.publicKey)}
+                  onClick={() => void syncFromChain(keyRecord.publicKey)}
                   disabled={busyAction !== null}
                   title="Sincronizar saldo y bóveda desde Stellar Testnet"
                 >
@@ -713,71 +927,97 @@ export default function ClienteScreen() {
             )}
           </div>
 
-          {/* Active Vault Card */}
-          {vaultRecord && <div className="card vault-summary-card">
-            <div className="vault-header">
-              <span className="badge">
-                <ShieldCheck size={14} /> Saldo para pagar sin señal
-              </span>
-              {vaultRecord && (
+          {/* Active Vault & Exact Spending Breakdown Card */}
+          {vaultRecord && accounting && (
+            <div className="card vault-summary-card">
+              <div className="vault-header">
+                <span className="badge">
+                  <ShieldCheck size={14} /> Bóveda de {activeProfileLabel}
+                </span>
                 <span className={`status-badge ${isVaultExpired ? 'status-rechazado' : 'status-liquidado'}`}>
-                  {isVaultExpired ? 'Plazo cumplido según tu teléfono' : 'Preparado para pagar'}
+                  {isVaultExpired ? 'Plazo cumplido según tu teléfono' : 'Lista para pagar sin señal'}
                 </span>
-              )}
-            </div>
+              </div>
 
-            <div className="vault-balance-display">
-              <span className="label">Saldo disponible para pagar offline:</span>
-              <span className="balance-amount">
-                S/ {vaultRecord ? formatStroops(spendableVaultBalance) : '0.00'} <small>tPEN</small>
-              </span>
-              {vaultRecord ? (
-                <>
-                  <span className="vault-limits">
-                    <Clock size={14} /> Vence: {new Date(vaultRecord.expiresAt * 1000).toLocaleString()} · Tope/vale:{' '}
-                    {formatSoles(vaultRecord.maxPerVoucher)}
-                  </span>
-                  {!isVaultExpired && secondsUntilExpiry <= 300 && (
-                    <span className="vault-countdown">
-                      Vence en {Math.floor(secondsUntilExpiry / 60)}m {secondsUntilExpiry % 60}s
+              <div className="vault-balance-display">
+                <span className="label">Saldo disponible para pagar ahora:</span>
+                <span className="balance-amount">
+                  S/ {formatStroops(spendableVaultBalance)} <small>tPEN</small>
+                </span>
+
+                {/* 3-Box Exact Money Breakdown: Apartado inicial / Dinero gastado / En bóveda Stellar */}
+                <div className="accounting-grid" aria-label="Resumen de dinero de tu bóveda">
+                  <div className="accounting-box">
+                    <span className="accounting-label">Apartado inicial</span>
+                    <span className="accounting-value">S/ {formatStroops(accounting.initialBudgetStroops)}</span>
+                    <span className="accounting-sub">Total reservado</span>
+                  </div>
+
+                  <div className="accounting-box accounting-box-spent">
+                    <span className="accounting-label">Dinero gastado</span>
+                    <span className="accounting-value spent">
+                      {accounting.totalSpentStroops > 0n
+                        ? `- S/ ${formatStroops(accounting.totalSpentStroops)}`
+                        : 'S/ 0.00'}
                     </span>
-                  )}
-                </>
-              ) : (
+                    <span className="accounting-sub">
+                      {accounting.pendingSpentStroops > 0n && accounting.settledSpentStroops > 0n
+                        ? `S/ ${formatStroops(accounting.settledSpentStroops)} cobrado · S/ ${formatStroops(
+                            accounting.pendingSpentStroops
+                          )} pendiente`
+                        : accounting.pendingSpentStroops > 0n
+                        ? `S/ ${formatStroops(accounting.pendingSpentStroops)} en vale(s) por cobrar`
+                        : accounting.settledSpentStroops > 0n
+                        ? `S/ ${formatStroops(accounting.settledSpentStroops)} ya cobrado en tienda`
+                        : 'Sin compras aún'}
+                    </span>
+                  </div>
+
+                  <div className="accounting-box">
+                    <span className="accounting-label">En contrato Stellar</span>
+                    <span className="accounting-value">S/ {formatStroops(accounting.onChainStroops)}</span>
+                    <span className="accounting-sub">Custodia Soroban</span>
+                  </div>
+                </div>
+
                 <span className="vault-limits">
-                  Aún no tienes una bóveda activa. Aparta Soles abajo mientras tengas conexión.
+                  <Clock size={14} /> Vence: {new Date(vaultRecord.expiresAt * 1000).toLocaleString()} · Tope/compra:{' '}
+                  {formatSoles(vaultRecord.maxPerVoucher)}
                 </span>
-              )}
-            </div>
+                {!isVaultExpired && secondsUntilExpiry <= 300 && (
+                  <span className="vault-countdown">
+                    Vence en {Math.floor(secondsUntilExpiry / 60)}m {secondsUntilExpiry % 60}s
+                  </span>
+                )}
+              </div>
 
-            <div className="action-buttons-grid">
-              <button
-                className="btn btn-action-pay"
-                disabled={!vaultRecord || isVaultExpired || spendableVaultBalance <= 0n}
-                ref={scanTrigger}
-                onClick={() => setScanningQRA(true)}
-              >
-                <QrCode size={20} />
-                <span>Escanear el QR del comercio</span>
-              </button>
-
-              {vaultRecord && !isVaultExpired && (
+              <div className="action-buttons-grid">
                 <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setShowTopUp((prev) => !prev)}
-                  disabled={busyAction !== null}
+                  className="btn btn-action-pay"
+                  disabled={isVaultExpired || spendableVaultBalance <= 0n}
+                  ref={scanTrigger}
+                  onClick={() => setScanningQRA(true)}
                 >
-                  <PlusCircle size={16} /> Recargar bóveda (+ S/)
+                  <QrCode size={20} />
+                  <span>Escanear QR de TIENDA PRUEBA / comercio</span>
                 </button>
-              )}
 
-              {vaultRecord && (
+                {!isVaultExpired && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setShowTopUp((prev) => !prev)}
+                    disabled={busyAction !== null}
+                  >
+                    <PlusCircle size={16} /> Recargar bóveda (+ S/)
+                  </button>
+                )}
+
                 <button
                   type="button"
                   className={`btn ${isVaultExpired ? 'btn-primary' : 'btn-secondary'}`}
                   disabled={!isVaultExpired || busyAction !== null}
-                  onClick={handleCloseVault}
+                  onClick={() => void handleCloseVault()}
                 >
                   <Unlock size={16} />
                   {busyAction === 'close_vault'
@@ -786,28 +1026,28 @@ export default function ClienteScreen() {
                     ? 'Cerrar bóveda y recuperar saldo restante'
                     : 'Cerrar bóveda (disponible al vencer)'}
                 </button>
+              </div>
+
+              {/* Inline Top-Up Form */}
+              {showTopUp && !isVaultExpired && (
+                <form onSubmit={handleTopUp} className="inline-topup-form">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Monto de recarga en soles"
+                    value={topUpAmount}
+                    onChange={(e) => setTopUpAmount(e.target.value)}
+                    placeholder="Monto en S/"
+                    className="input-text"
+                    required
+                  />
+                  <button type="submit" className="btn btn-primary" disabled={busyAction !== null}>
+                    {busyAction === 'top_up' ? 'Enviando...' : 'Agregar S/'}
+                  </button>
+                </form>
               )}
             </div>
-
-            {/* Inline Top-Up Form */}
-            {vaultRecord && showTopUp && !isVaultExpired && (
-              <form onSubmit={handleTopUp} className="inline-topup-form">
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  aria-label="Monto de recarga en soles"
-                  value={topUpAmount}
-                  onChange={(e) => setTopUpAmount(e.target.value)}
-                  placeholder="Monto en S/"
-                  className="input-text"
-                  required
-                />
-                <button type="submit" className="btn btn-primary" disabled={busyAction !== null}>
-                  {busyAction === 'top_up' ? 'Enviando...' : 'Agregar S/'}
-                </button>
-              </form>
-            )}
-          </div>}
+          )}
 
           {/* Open Vault Form */}
           {!vaultRecord && (
@@ -816,14 +1056,16 @@ export default function ClienteScreen() {
                 <Lock size={20} className="inline-icon" />
                 <h3>Preparar saldo para pagar sin señal</h3>
                 <p>
-                  Elige cuánto de tu saldo de prueba quieres usar sin internet. Cuando venza el plazo, podrás recuperar lo que sobre.
+                  Elige cuánto de tu saldo de prueba quieres usar sin internet. Cuando venza el plazo, podrás recuperar
+                  lo que sobre.
                 </p>
               </div>
 
               <form onSubmit={handleAbrirBoveda} className="form-vertical">
                 <div className="form-group">
                   <label htmlFor="reserve-amount">Monto total a apartar (S/):</label>
-                  <input id="reserve-amount"
+                  <input
+                    id="reserve-amount"
                     type="text"
                     inputMode="decimal"
                     value={vaultAmount}
@@ -847,7 +1089,8 @@ export default function ClienteScreen() {
 
                 <div className="form-group">
                   <label htmlFor="purchase-limit">Tope máximo por compra (S/):</label>
-                  <input id="purchase-limit"
+                  <input
+                    id="purchase-limit"
                     type="text"
                     inputMode="decimal"
                     value={maxPerVoucher}
@@ -859,7 +1102,8 @@ export default function ClienteScreen() {
 
                 <div className="form-group">
                   <label htmlFor="reserve-duration">Vigencia de la bóveda:</label>
-                  <select id="reserve-duration"
+                  <select
+                    id="reserve-duration"
                     value={vaultDurationSec}
                     onChange={(e) => setVaultDurationSec(e.target.value)}
                     className="input-text"
@@ -901,31 +1145,49 @@ export default function ClienteScreen() {
                 </div>
                 <div className="confirm-box">
                   <div className="confirm-amount">
-                    <span>Monto a pagar:</span>
+                    <span>Monto a descontar:</span>
                     <h2>{formatSoles(scannedQRA.amount)}</h2>
                   </div>
-                  <p className="payment-recipient">{scannedQRA.merchantName
-                    ? `Para ${scannedQRA.merchantName}` : 'Comercio receptor'}</p>
+                  <p className="payment-recipient">
+                    Para:{' '}
+                    {scannedQRA.merchantName ||
+                      resolveKnownActorName(scannedQRA.merchantAddress) ||
+                      'Comercio receptor'}
+                  </p>
+                  <p className="subtext">
+                    Saldo tras pagar:{' '}
+                    <strong>
+                      {formatSoles(
+                        spendableVaultBalance > scannedQRA.amount
+                          ? spendableVaultBalance - scannedQRA.amount
+                          : 0n
+                      )}
+                    </strong>
+                  </p>
                   <details className="payment-address">
-                    <summary>{scannedQRA.merchantAddress.slice(0, 4)}…{scannedQRA.merchantAddress.slice(-4)}</summary>
-                    <button type="button" className="btn btn-secondary"
-                      onClick={() => handleCopy(scannedQRA.merchantAddress, 'recipient')}>
+                    <summary>
+                      {scannedQRA.merchantAddress.slice(0, 4)}…{scannedQRA.merchantAddress.slice(-4)}
+                    </summary>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => void handleCopy(scannedQRA.merchantAddress, 'recipient')}
+                    >
                       {copiedId === 'recipient' ? 'Dirección copiada' : 'Copiar dirección'}
                     </button>
                   </details>
-                  <p className="subtext">
-                    Al confirmar, muestra tu vale al comercio para que pueda cobrarlo cuando vuelva la señal.
-                  </p>
                 </div>
                 {statusMsg?.type === 'error' && (
-                  <p className="alert alert-error" role="alert">{statusMsg.text}</p>
+                  <p className="alert alert-error" role="alert">
+                    {statusMsg.text}
+                  </p>
                 )}
                 <div className="btn-group">
                   <button className="btn btn-secondary" onClick={() => setStep('boveda')}>
                     Cancelar
                   </button>
-                  <button className="btn btn-primary" onClick={handleConfirmarPago}>
-                    <ArrowRight size={16} /> Confirmar {formatSoles(scannedQRA.amount)}
+                  <button className="btn btn-primary" onClick={() => void handleConfirmarPago()}>
+                    <ArrowRight size={16} /> Pagar {formatSoles(scannedQRA.amount)}
                   </button>
                 </div>
               </div>
@@ -938,7 +1200,7 @@ export default function ClienteScreen() {
               <div className="scanner-content qrb-modal-card">
                 <div className="qrb-modal-header">
                   <span className="badge">
-                    <CheckCircle size={14} /> ¡Vale Firmado sin Señal!
+                    <CheckCircle size={14} /> ¡Vale de {activeProfileLabel} firmado!
                   </span>
                   <button
                     type="button"
@@ -958,6 +1220,9 @@ export default function ClienteScreen() {
 
                 <div className="qrb-details">
                   <h2 className="charge-amount">{lastPaidAmount}</h2>
+                  <p className="subtext">
+                    Saldo disponible restante: <strong>{formatSoles(spendableVaultBalance)}</strong>
+                  </p>
                   <p className="voucher-code" title={generatedQRB}>
                     {generatedQRB.slice(0, 32)}...
                   </p>
@@ -967,7 +1232,7 @@ export default function ClienteScreen() {
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => handleCopy(generatedQRB, 'qrb-code')}
+                    onClick={() => void handleCopy(generatedQRB, 'qrb-code')}
                   >
                     {copiedId === 'qrb-code' ? <Check size={16} /> : <Copy size={16} />}
                     {copiedId === 'qrb-code' ? 'Copiado' : 'Copiar mi vale'}
@@ -993,14 +1258,18 @@ export default function ClienteScreen() {
             </Suspense>
           )}
 
-          {/* Client Voucher History */}
+          {/* Client Voucher / Spending History */}
           <div className="card history-card">
             <div className="history-header">
               <History size={18} />
-              <h4>Vales Emitidos ({history.length})</h4>
+              <h4>
+                Compras de {activeProfileLabel} ({history.length})
+              </h4>
             </div>
             {history.length === 0 ? (
-              <p className="subtext">Aún no has emitido vales. Aquí podrás volver a ver el QR de los vales pendientes.</p>
+              <p className="subtext">
+                Aún no has realizado pagos con esta cuenta. Cada compra mostrará aquí el monto descontado y su estado.
+              </p>
             ) : (
               <ul className="history-list">
                 {history.map((v) => {
@@ -1012,16 +1281,16 @@ export default function ClienteScreen() {
                       : 'pendiente';
                   const badgeLabel =
                     v.status === 'liquidado'
-                      ? 'Liquidado'
+                      ? 'Cobrado en Stellar'
                       : v.status === 'rechazado'
                       ? v.error || 'Vencido'
-                      : 'Pendiente';
+                      : 'Descontado · Por cobrar';
 
                   return (
                     <li key={v.id} className="history-item">
                       <div className="item-info">
                         <span className="item-merchant">
-                          Para: {v.merchant.slice(0, 6)}...{v.merchant.slice(-4)}
+                          Para: {formatActorDisplay(v.merchant, v.merchantName)}
                         </span>
                         <span className="item-date">
                           {new Date(v.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -1029,7 +1298,7 @@ export default function ClienteScreen() {
                         <span className={`status-badge status-${badgeStatus}`}>{badgeLabel}</span>
                       </div>
                       <div className="history-right">
-                        <span className="item-amount">- {formatSoles(v.amount)}</span>
+                        <span className="item-amount accounting-value spent">- {formatSoles(v.amount)}</span>
                         {v.qrString && v.status === 'pendiente' && (
                           <button
                             type="button"

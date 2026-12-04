@@ -1,5 +1,5 @@
 import type { Receipt, Voucher } from '../lib/storage';
-import { formatSoles, TESTNET_CONFIG } from '../lib/stellar';
+import { formatActorDisplay, formatSoles, TESTNET_CONFIG } from '../lib/stellar';
 
 export function receiptHeading(voucher: Voucher) {
   if (voucher.status === 'liquidado') return 'Cobro acreditado';
@@ -23,17 +23,19 @@ export function ReceiptStatus({ receipt, voucher, online }: {
   const settled = voucher.status === 'liquidado';
   const rejected = voucher.status === 'rechazado';
   const heading = receiptHeading(voucher);
-  const detail = settled ? 'El comercio recibió los soles de prueba.'
+  const payerLabel = formatActorDisplay(voucher.signer);
+  const detail = settled ? `Se sumaron ${formatSoles(voucher.amount)} al saldo en Stellar de la tienda.`
     : rejected ? voucher.error || 'Consulta el motivo en el historial.'
     : voucher.error ? voucher.error : voucher.txHash ? 'La operación se envió. Falta la confirmación de la red.'
     : voucher.submissionStarted ? 'Estamos verificando el resultado del intento de cobro.'
-    : online ? 'El abono sigue pendiente.' : 'Cuando vuelva internet, intentaremos cobrarlo.';
+    : online ? 'El abono sigue pendiente de liquidar.' : 'Guardado en caja offline. Cuando vuelva internet se acreditará en Stellar.';
 
   return (
     <section className="card receipt" data-state={voucher.status} aria-label="Resultado del cobro">
       <div role="status" aria-live="polite" aria-atomic="true">
         <h2>{heading}</h2>
-        <strong className="charge-amount">{formatSoles(voucher.amount)}</strong>
+        <strong className="charge-amount">+ {formatSoles(voucher.amount)}</strong>
+        <p className="receipt-payer">Cliente: <strong>{payerLabel}</strong></p>
         <p>{detail}</p>
 
       </div>

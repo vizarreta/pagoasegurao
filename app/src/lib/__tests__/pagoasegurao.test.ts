@@ -11,7 +11,10 @@ import {
   mapSorobanError,
   buildCanonicalMessage,
   verifySignature,
+  registerRuntimeActorName,
+  formatActorDisplay,
 } from '../stellar';
+import { computeClientVaultAccounting, computeMerchantAccounting } from '../accounting';
 import { CONTRACT_ERROR_MAP, parseContractError } from '../../../../api/_errors';
 import { base64urlEncode, base64urlDecode, generateNonce, generateRequestId } from '../qr';
 import {
@@ -236,5 +239,93 @@ describe('Cross-language shared test vector', () => {
     assert.equal(msg.length, 161);
     assert.equal(msg.toString('hex'), vector.message_hex);
     assert.equal(verifySignature(signerPub, msg, Buffer.from(vector.signature_hex, 'hex')), vector.expected_valid);
+  });
+});
+
+describe('Exact client & merchant accounting (GUSTAVO, CARLOS -> TIENDA PRUEBA)', () => {
+  it('discounts offline vouchers immediately, avoids double-deduction on settlement, and sums into store register', () => {
+    const gustavo = randomKeypair().publicKey();
+    const carlos = randomKeypair().publicKey();
+    const tienda = randomKeypair().publicKey();
+    registerRuntimeActorName(gustavo, 'GUSTAVO', '1000000000');
+    registerRuntimeActorName(carlos, 'CARLOS', '1000000000');
+    registerRuntimeActorName(tienda, 'TIENDA PRUEBA');
+
+    assert.ok(formatActorDisplay(gustavo).startsWith('GUSTAVO ('));
+    assert.ok(formatActorDisplay(carlos).startsWith('CARLOS ('));
+    assert.ok(formatActorDisplay(tienda).startsWith('TIENDA PRUEBA ('));
+
+    const expiresAt = 2_000_000_000;
+    // 1. GUSTAVO starts with S/ 100.00 in vault, 0 spent
+    const gustavoVaultInitial = {
+      signer: gustavo,
+      owner: gustavo,
+      balance: '1000000000',
+      onChainBalance: '1000000000',
+      initialBalance: '1000000000',
+      expiresAt,
+      maxPerVoucher: '500000000',
+    };
+    const startAcct = computeClientVaultAccounting(gustavoVaultInitial, [], 1_000_000_000n);
+    assert.equal(startAcct.availableStroops, 1_000_000_000n);
+    assert.equal(startAcct.totalSpentStroops, 0n);
+
+    // 2. GUSTAVO pays S/ 15.00 offline to TIENDA PRUEBA
+    const vGustavo = {
+      id: 'v-gustavo-1',
+      signer: gustavo,
+      merchant: tienda,
+      merchantName: 'TIENDA PRUEBA',
+      amount: '150000000',
+      nonce: '101',
+      expiry: String(expiresAt),
+      signature: '00'.repeat(64),
+      status: 'pendiente' as const,
+      createdAt: 1000,
+    };
+    const afterOfflineAcct = computeClientVaultAccounting(gustavoVaultInitial, [vGustavo], 1_000_000_000n);
+    assert.equal(afterOfflineAcct.availableStroops, 850_000_000n); // S/ 85.00 available
+    assert.equal(afterOfflineAcct.pendingSpentStroops, 150_000_000n); // S/ 15.00 pending
+    assert.equal(afterOfflineAcct.totalSpentStroops, 150_000_000n); // S/ 15.00 total spent
+
+    // 3. CARLOS also pays S/ 22.50 offline to TIENDA PRUEBA
+    const vCarlos = {
+      id: 'v-carlos-1',
+      signer: carlos,
+      merchant: tienda,
+      merchantName: 'TIENDA PRUEBA',
+      amount: '225000000',
+      nonce: '202',
+      expiry: String(expiresAt),
+      signature: '00'.repeat(64),
+      status: 'pendiente' as const,
+      createdAt: 1001,
+    };
+
+    // Store register while offline (0 on Stellar + S/ 37.50 pending offline = S/ 37.50 total)
+    const storeOffline = computeMerchantAccounting('0', [vGustavo, vCarlos]);
+    assert.equal(storeOffline.creditedStellarStroops, 0n);
+    assert.equal(storeOffline.pendingOfflineStroops, 375_000_000n);
+    assert.equal(storeOffline.totalRegisterStroops, 375_000_000n);
+
+    // 4. TIENDA PRUEBA goes online and settles BOTH vouchers (Stellar balance becomes S/ 37.50)
+    const vGustavoSettled = { ...vGustavo, status: 'liquidado' as const, txHash: 'abc' };
+    const vCarlosSettled = { ...vCarlos, status: 'liquidado' as const, txHash: 'def' };
+    const storeSettled = computeMerchantAccounting('37.5000000', [vGustavoSettled, vCarlosSettled]);
+    assert.equal(storeSettled.creditedStellarStroops, 375_000_000n); // S/ 37.50 in Stellar
+    assert.equal(storeSettled.pendingOfflineStroops, 0n); // S/ 0.00 pending
+    assert.equal(storeSettled.totalRegisterStroops, 375_000_000n); // S/ 37.50 total (zero double-count!)
+
+    // 5. GUSTAVO syncs with chain (onChainBalance = S/ 85.00, voucher = liquidado)
+    const gustavoVaultSynced = {
+      ...gustavoVaultInitial,
+      balance: '850000000',
+      onChainBalance: '850000000',
+    };
+    const afterSyncAcct = computeClientVaultAccounting(gustavoVaultSynced, [vGustavoSettled], 1_000_000_000n);
+    assert.equal(afterSyncAcct.availableStroops, 850_000_000n); // Still S/ 85.00 (no double deduction!)
+    assert.equal(afterSyncAcct.settledSpentStroops, 150_000_000n); // S/ 15.00 settled
+    assert.equal(afterSyncAcct.pendingSpentStroops, 0n);
+    assert.equal(afterSyncAcct.totalSpentStroops, 150_000_000n); // S/ 15.00 total spent
   });
 });

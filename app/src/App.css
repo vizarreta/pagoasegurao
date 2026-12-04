@@ -1069,3 +1069,171 @@ input, select, .card, .scanner-viewport { min-width: 0; max-width: 100%; }
   white-space: nowrap;
   border: 0;
 }
+
+/* Demo Profiles & Crystal-Clear Accounting Breakdown */
+.profile-selector-grid {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.profile-btn {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 2px solid var(--primary);
+  background: #F0FDFA;
+  color: var(--text);
+  font-weight: 700;
+  font-size: 0.95rem;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+}
+
+.profile-btn:hover {
+  background: var(--primary);
+  color: #FFFFFF;
+}
+
+.profile-btn-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.profile-btn-sub {
+  font-size: 0.76rem;
+  font-weight: 500;
+  opacity: 0.85;
+}
+
+.profile-switcher-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed #CBD5E1;
+}
+
+.profile-switcher-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.profile-pill {
+  padding: 5px 10px;
+  min-height: 36px !important;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #FFFFFF;
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.profile-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #FFFFFF;
+}
+
+.accounting-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.accounting-box {
+  background: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.accounting-box-spent {
+  background: #FEF2F2;
+  border-color: #FECACA;
+}
+
+.accounting-box-earned {
+  background: #F0FDF4;
+  border-color: #BBF7D0;
+}
+
+.accounting-box-pending {
+  background: #FFFBEB;
+  border-color: #FDE68A;
+}
+
+.accounting-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.accounting-value {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.accounting-value.spent {
+  color: var(--danger);
+}
+
+.accounting-value.earned {
+  color: var(--success);
+}
+
+.accounting-value.pending {
+  color: var(--warning);
+}
+
+.accounting-sub {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.merchant-total-banner {
+  background: #F0FDF4;
+  border: 1px solid #86EFAC;
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.merchant-total-val {
+  font-size: 1.55rem;
+  font-weight: 800;
+  color: var(--success);
+}
+
+.receipt-payer {
+  font-size: 0.9rem;
+  margin: 4px 0;
+  color: var(--text);
+}
+
+@media (max-width: 26rem) {
+  .accounting-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

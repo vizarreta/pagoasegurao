@@ -74,8 +74,8 @@ async function fundWithFriendbot(pubKey: string, label: string): Promise<void> {
       }
       const txt = await res.text();
       console.warn(`Intento ${attempt} Friendbot (${res.status}): ${txt.slice(0, 140)}`);
-    } catch (err: any) {
-      console.warn(`Intento ${attempt} Friendbot error: ${err.message}`);
+    } catch (err: unknown) {
+      console.warn(`Intento ${attempt} Friendbot error: ${err instanceof Error ? err.message : String(err)}`);
     }
     await sleep(3000);
   }

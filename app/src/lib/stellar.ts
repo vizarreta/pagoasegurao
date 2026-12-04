@@ -29,6 +29,16 @@ const DEFAULT_DEPLOYMENT = {
   explorerBase: 'https://stellar.expert/explorer/testnet',
 };
 
+interface PublicDemoProfileMeta {
+  id: string;
+  name: string;
+  role: string;
+  publicKey: string;
+  initialVaultBalance?: string;
+  maxPerVoucher?: string;
+  openVaultTx?: string | null;
+}
+
 interface TestnetDeploymentJson {
   networkPassphrase?: string;
   rpcUrl?: string;
@@ -39,6 +49,7 @@ interface TestnetDeploymentJson {
   tokenContractId?: string;
   contractId?: string;
   relayerAccount?: string;
+  demoProfiles?: Record<string, PublicDemoProfileMeta>;
 }
 
 const d: TestnetDeploymentJson = testnetDeployment || {};
@@ -59,6 +70,75 @@ export const TESTNET_CONFIG = {
   relayerAccount: d.relayerAccount || DEFAULT_DEPLOYMENT.relayerAccount,
   explorerBase: DEFAULT_DEPLOYMENT.explorerBase,
 };
+
+export const PUBLIC_DEMO_PROFILES: Record<string, PublicDemoProfileMeta> = d.demoProfiles || {};
+
+const runtimeActorNames = new Map<string, string>();
+const runtimeInitialVaults = new Map<string, bigint>();
+
+for (const meta of Object.values(PUBLIC_DEMO_PROFILES)) {
+  if (meta?.publicKey && meta?.name) {
+    runtimeActorNames.set(meta.publicKey, meta.name);
+  }
+  if (meta?.publicKey && meta?.initialVaultBalance) {
+    try {
+      runtimeInitialVaults.set(meta.publicKey, BigInt(meta.initialVaultBalance));
+    } catch {
+      // Ignore malformed string
+    }
+  }
+}
+
+export function registerRuntimeActorName(publicKey: string, name: string, initialVaultStroops?: string): void {
+  if (publicKey && name) {
+    runtimeActorNames.set(publicKey, name);
+  }
+  if (publicKey && initialVaultStroops) {
+    try {
+      runtimeInitialVaults.set(publicKey, BigInt(initialVaultStroops));
+    } catch {
+      // Ignore malformed string
+    }
+  }
+}
+
+export function resolveKnownActorName(publicKey: string): string | null {
+  return runtimeActorNames.get(publicKey) || null;
+}
+
+export function formatActorDisplay(publicKey: string, explicitName?: string): string {
+  const shortAddr = `${publicKey.slice(0, 4)}…${publicKey.slice(-4)}`;
+  const label = (explicitName && explicitName.trim()) || resolveKnownActorName(publicKey);
+  return label ? `${label} (${shortAddr})` : `${publicKey.slice(0, 6)}...${publicKey.slice(-4)}`;
+}
+
+export function getKnownInitialVaultStroops(publicKey: string): bigint | null {
+  return runtimeInitialVaults.get(publicKey) ?? null;
+}
+
+export interface DemoProfileCredentials {
+  id: 'gustavo' | 'carlos' | 'tienda_prueba';
+  name: string;
+  role: 'cliente' | 'comercio';
+  publicKey: string;
+  secretKey: string;
+  initialVaultBalance?: string;
+}
+
+export async function fetchDemoProfilesFromServer(): Promise<Record<string, DemoProfileCredentials>> {
+  const res = await fetch('/api/demo-profiles', { cache: 'no-store' });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    profiles?: Record<string, DemoProfileCredentials>;
+  };
+  if (!res.ok || !data.ok || !data.profiles) {
+    return {};
+  }
+  for (const prof of Object.values(data.profiles)) {
+    registerRuntimeActorName(prof.publicKey, prof.name, prof.initialVaultBalance);
+  }
+  return data.profiles;
+}
 
 export function mapSorobanError(raw: string): string {
   const match = raw.match(/Error\(Contract,\s*#(\d+)\)/i);
@@ -190,8 +270,40 @@ export interface AccountBalances {
   hasTrustline: boolean;
 }
 
+export async function fetchTokenSacBalanceStroops(publicKey: string): Promise<bigint | null> {
+  try {
+    const server = new rpc.Server(TESTNET_CONFIG.rpcUrl);
+    const dummyAcc = new Account(TESTNET_CONFIG.relayerAccount, '0');
+    const tx = new TransactionBuilder(dummyAcc, {
+      fee: '100',
+      networkPassphrase: TESTNET_CONFIG.networkPassphrase,
+    })
+      .addOperation(
+        Operation.invokeContractFunction({
+          contract: TESTNET_CONFIG.tokenContractId,
+          function: 'balance',
+          args: [Address.fromString(publicKey).toScVal()],
+        })
+      )
+      .setTimeout(30)
+      .build();
+
+    const sim = await server.simulateTransaction(tx);
+    if (rpc.Api.isSimulationSuccess(sim) && sim.result) {
+      const val = scValToNative(sim.result.retval) as bigint | string | number;
+      return BigInt(val);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchAccountBalances(publicKey: string): Promise<AccountBalances> {
-  const res = await fetch(`${TESTNET_CONFIG.horizonUrl}/accounts/${publicKey}`);
+  const [res, sacStroops] = await Promise.all([
+    fetch(`${TESTNET_CONFIG.horizonUrl}/accounts/${publicKey}`, { cache: 'no-store' }),
+    fetchTokenSacBalanceStroops(publicKey),
+  ]);
   if (res.status === 404) {
     return { exists: false, xlm: '0', balance: '0', hasTrustline: false };
   }
@@ -205,11 +317,14 @@ export async function fetchAccountBalances(publicKey: string): Promise<AccountBa
   const token = data.balances.find(
     (b) => b.asset_code === TESTNET_CONFIG.assetCode && b.asset_issuer === TESTNET_CONFIG.issuer
   );
+  const hasTrustline = Boolean(token);
+  const resolvedBalance =
+    hasTrustline && sacStroops !== null ? formatStroops(sacStroops) : token ? token.balance : '0';
   return {
     exists: true,
     xlm: native ? native.balance : '0',
-    balance: token ? token.balance : '0',
-    hasTrustline: Boolean(token),
+    balance: resolvedBalance,
+    hasTrustline,
   };
 }
 
@@ -379,11 +494,17 @@ export interface RemoteVaultResponse {
     maxPerVoucher: string;
   } | null;
   balances: AccountBalances;
+  redeemedNonces?: string[];
+  unredeemedNonces?: string[];
   syncedAt: number;
 }
 
-export async function fetchVaultFromRelayer(signerPublicKey: string): Promise<RemoteVaultResponse> {
-  const res = await fetch(`/api/vault/${encodeURIComponent(signerPublicKey)}`);
+export async function fetchVaultFromRelayer(
+  signerPublicKey: string,
+  pendingNonces: string[] = []
+): Promise<RemoteVaultResponse> {
+  const query = pendingNonces.length > 0 ? `?nonces=${encodeURIComponent(pendingNonces.join(','))}` : '';
+  const res = await fetch(`/api/vault/${encodeURIComponent(signerPublicKey)}${query}`, { cache: 'no-store' });
   const data = await res.json();
   if (!res.ok || !data.ok) {
     throw new Error(data.error || 'No se pudo consultar la bóveda en Stellar Testnet.');

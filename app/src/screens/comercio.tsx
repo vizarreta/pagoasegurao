@@ -10,6 +10,10 @@ import {
   fetchAccountBalances,
   activateAccountWithFaucet,
   fetchVaultFromRelayer,
+  fetchDemoProfilesFromServer,
+  registerRuntimeActorName,
+  resolveKnownActorName,
+  formatActorDisplay,
   parseAmountToStroops,
   formatStroops,
   formatSoles,
@@ -21,6 +25,8 @@ import {
   type Receipt,
   saveKeys,
   getKeys,
+  saveProfileKeys,
+  getProfileKeys,
   saveMerchantVoucher,
   getMerchantVouchers,
   hasMerchantVoucher,
@@ -31,6 +37,7 @@ import {
   VoucherRecord,
   CachedVaultRecord,
 } from '../lib/storage';
+import { computeMerchantAccounting } from '../lib/accounting';
 import {
   encodeSignedQRA,
   decodeQRB,
@@ -54,7 +61,6 @@ import {
   Coins,
   Copy,
   Check,
-
   Sparkles,
   X,
 } from 'lucide-react';
@@ -64,8 +70,9 @@ interface StatusAlert {
   text: string;
 }
 
-const PRESET_AMOUNTS = ['2.00', '5.00', '10.00', '20.00'];
+const PRESET_AMOUNTS = ['5.00', '10.00', '15.00', '25.00'];
 const ACTIVE_QRA_STORAGE_KEY = 'pagoasegurao_active_qra';
+const MERCHANT_NAME_PREFIX = 'pagoasegurao_merchant_name:';
 
 function sortMerchantQueue(items: VoucherRecord[]): VoucherRecord[] {
   return [...items].sort((a, b) => {
@@ -80,6 +87,23 @@ function sortMerchantQueue(items: VoucherRecord[]): VoucherRecord[] {
   });
 }
 
+async function pollSubmissionUntilResolved(
+  hash: string,
+  maxAttempts = 6,
+  delayMs = 1200
+): Promise<{ status: string; latestLedgerCloseTime: number }> {
+  let latestCloseTime = 0;
+  for (let i = 0; i < maxAttempts; i++) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    const sub = await lookupSubmission(hash);
+    latestCloseTime = sub.latestLedgerCloseTime;
+    if (sub.status === 'SUCCESS' || sub.status === 'FAILED') {
+      return { status: sub.status, latestLedgerCloseTime: latestCloseTime };
+    }
+  }
+  return { status: 'NOT_FOUND', latestLedgerCloseTime: latestCloseTime };
+}
+
 export default function ComercioScreen({ online }: { online: boolean }) {
   const [keyRecord, setKeyRecord] = useState<KeyRecord | null>(null);
   const keyRecordRef = useRef<KeyRecord | null>(null);
@@ -87,8 +111,8 @@ export default function ComercioScreen({ online }: { online: boolean }) {
   const [balances, setBalances] = useState<AccountBalances | null>(null);
   const [activating, setActivating] = useState<boolean>(false);
 
-  const [merchantName, setMerchantName] = useState('');
-  const [amountInput, setAmountInput] = useState<string>('5.00');
+  const [merchantName, setMerchantName] = useState('TIENDA PRUEBA');
+  const [amountInput, setAmountInput] = useState<string>('15.00');
   const [generatedQRA, setGeneratedQRA] = useState<string | null>(null);
   const [expectedChargeUnits, setExpectedChargeUnits] = useState<bigint | null>(null);
 
@@ -104,10 +128,17 @@ export default function ComercioScreen({ online }: { online: boolean }) {
   const [statusMsg, setStatusMsg] = useState<StatusAlert | null>(null);
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
+  const getQueueForMerchant = useCallback(async (merchantPubKey: string): Promise<VoucherRecord[]> => {
+    const all = await getMerchantVouchers();
+    return sortMerchantQueue(all.filter((v) => v.merchant === merchantPubKey));
+  }, []);
+
   const refreshMerchantBalances = useCallback(async (pubKey: string) => {
     try {
       const bal = await fetchAccountBalances(pubKey);
-      setBalances(bal);
+      if (keyRecordRef.current?.publicKey === pubKey) {
+        setBalances(bal);
+      }
     } catch {
       // Offline — keep last known balances
     }
@@ -115,13 +146,14 @@ export default function ComercioScreen({ online }: { online: boolean }) {
 
   const syncQueue = useCallback(
     async (merchantPubKey?: string) => {
-      if (syncingRef.current) return;
+      const pub = merchantPubKey || keyRecordRef.current?.publicKey;
+      if (!pub || syncingRef.current) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setStatusMsg({ type: 'warning', text: 'Sin conexión. Los vales se liquidarán al recuperar señal.' });
         return;
       }
 
-      const freshQueue = sortMerchantQueue(await getMerchantVouchers());
+      const freshQueue = await getQueueForMerchant(pub);
       const pendings = freshQueue.filter((v) => v.status === 'pendiente');
       if (pendings.length === 0) return;
 
@@ -129,10 +161,11 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       setSyncing(true);
       setStatusMsg({
         type: 'info',
-        text: `Liquidando ${pendings.length} vale(s) en Stellar Testnet (comisión patrocinada por relayer)...`,
+        text: `Acreditando ${pendings.length} vale(s) en la cuenta de la tienda en Stellar Testnet (sin comisión)...`,
       });
 
       let settledCount = 0;
+      let settledStroopsThisRun = 0n;
       let pendingConfirmCount = 0;
       let rejectedCount = 0;
       let networkFailCount = 0;
@@ -145,12 +178,15 @@ export default function ComercioScreen({ online }: { online: boolean }) {
               if (submission.status === 'SUCCESS') {
                 await updateMerchantVoucherStatus(v.id, 'liquidado', v.txHash);
                 settledCount++;
+                settledStroopsThisRun += BigInt(v.amount);
               } else if (submission.status === 'FAILED') {
                 await updateMerchantVoucherStatus(v.id, 'rechazado', v.txHash, 'La red rechazó la operación.');
                 rejectedCount++;
-              } else if (v.submissionExpiresAt && submission.latestLedgerCloseTime > v.submissionExpiresAt &&
-                         await checkVoucherRedeemedOnChain(v.signer, v.nonce) === false) {
-                // Leave the expired attempt out of the next submission. Soroban still guards the nonce.
+              } else if (
+                v.submissionExpiresAt &&
+                submission.latestLedgerCloseTime > v.submissionExpiresAt &&
+                (await checkVoucherRedeemedOnChain(v.signer, v.nonce)) === false
+              ) {
                 await updateMerchantVoucherStatus(v.id, 'pendiente', null);
                 if (BigInt(submission.latestLedgerCloseTime) >= BigInt(v.expiry)) {
                   await updateMerchantVoucherStatus(v.id, 'rechazado', undefined, 'El vale venció antes de acreditarse.');
@@ -169,13 +205,19 @@ export default function ComercioScreen({ online }: { online: boolean }) {
               continue;
             }
             if (redeemed) {
-              await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, 'La red registra este identificador como canjeado. Falta el comprobante para atribuir el abono a este vale.');
+              await updateMerchantVoucherStatus(
+                v.id,
+                'pendiente',
+                undefined,
+                'La red registra este identificador como canjeado. Falta el comprobante para atribuir el abono a este vale.'
+              );
               pendingConfirmCount++;
               continue;
             }
             await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, undefined, true);
-            setQueue((current) => current.map((item) => item.id === v.id
-              ? { ...item, submissionStarted: true } : item));
+            setQueue((current) =>
+              current.map((item) => (item.id === v.id ? { ...item, submissionStarted: true } : item))
+            );
             const res = await fetch('/api/redeem', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -196,33 +238,50 @@ export default function ComercioScreen({ online }: { online: boolean }) {
               if (data.status === 'PENDING' || res.status === 202) {
                 const expiry = data.submissionExpiresAt;
                 await updateMerchantVoucherStatus(
-                  v.id, 'pendiente', data.hash, undefined, true,
+                  v.id,
+                  'pendiente',
+                  data.hash,
+                  undefined,
+                  true,
                   typeof expiry === 'number' && Number.isSafeInteger(expiry) && expiry > 0 ? expiry : undefined
                 );
-                // Give ledger ~2.5s to confirm from browser without risking Vercel timeout
-                await new Promise((r) => setTimeout(r, 2500));
-                const confirmed = await lookupSubmission(data.hash);
+                const confirmed = await pollSubmissionUntilResolved(data.hash, 6, 1200);
                 if (confirmed.status === 'SUCCESS') {
                   await updateMerchantVoucherStatus(v.id, 'liquidado', data.hash, undefined);
                   settledCount++;
+                  settledStroopsThisRun += BigInt(v.amount);
+                } else if (confirmed.status === 'FAILED') {
+                  await updateMerchantVoucherStatus(v.id, 'rechazado', data.hash, 'La red rechazó la operación.');
+                  rejectedCount++;
                 } else {
                   pendingConfirmCount++;
                 }
               } else if (data.status === 'SUCCESS') {
                 await updateMerchantVoucherStatus(v.id, 'liquidado', data.hash, undefined);
                 settledCount++;
+                settledStroopsThisRun += BigInt(v.amount);
               } else {
                 networkFailCount++;
               }
             } else if (data.alreadyRedeemed) {
-              await updateMerchantVoucherStatus(v.id, 'pendiente', undefined, 'Identificador canjeado. Falta confirmar el comprobante de este cobro.');
+              await updateMerchantVoucherStatus(
+                v.id,
+                'pendiente',
+                undefined,
+                'Identificador canjeado. Falta confirmar el comprobante de este cobro.'
+              );
               pendingConfirmCount++;
             } else {
               const errText = data.error || 'El contrato rechazó el vale.';
               if (res.status >= 500) {
                 networkFailCount++;
               } else {
-                await updateMerchantVoucherStatus(v.id, 'rechazado', typeof data.hash === 'string' ? data.hash : undefined, errText);
+                await updateMerchantVoucherStatus(
+                  v.id,
+                  'rechazado',
+                  typeof data.hash === 'string' ? data.hash : undefined,
+                  errText
+                );
                 rejectedCount++;
               }
             }
@@ -231,28 +290,30 @@ export default function ComercioScreen({ online }: { online: boolean }) {
           }
         }
 
-        const updatedQueue = sortMerchantQueue(await getMerchantVouchers());
+        const updatedQueue = await getQueueForMerchant(pub);
         setQueue(updatedQueue);
-
-        const pub = merchantPubKey || keyRecordRef.current?.publicKey;
-        if (pub) {
-          await refreshMerchantBalances(pub);
+        await refreshMerchantBalances(pub);
+        if (settledCount > 0) {
+          // Ensure Horizon catches up if lagging slightly behind Soroban RPC
+          window.setTimeout(() => {
+            void refreshMerchantBalances(pub);
+          }, 2000);
         }
 
         if (settledCount > 0 && rejectedCount === 0 && networkFailCount === 0 && pendingConfirmCount === 0) {
           setStatusMsg({
             type: 'ok',
-            text: `¡${settledCount} vale(s) liquidado(s) en Stellar Testnet! Revisa tu saldo en Soles y el enlace al explorador.`,
+            text: `¡Cobro acreditado! Se sumaron +${formatSoles(settledStroopsThisRun)} al saldo en Stellar de la tienda.`,
           });
         } else if (pendingConfirmCount > 0) {
           setStatusMsg({
             type: 'info',
-            text: `${settledCount} liquidado(s) y ${pendingConfirmCount} enviado(s) esperando confirmación final en Stellar Testnet.`,
+            text: `${settledCount} acreditado(s) y ${pendingConfirmCount} enviado(s) esperando confirmación final en Stellar Testnet.`,
           });
         } else if (rejectedCount > 0) {
           setStatusMsg({
             type: 'warning',
-            text: `Sincronización terminada: ${settledCount} liquidado(s), ${rejectedCount} rechazado(s). Revisa el motivo en la cola.`,
+            text: `Sincronización terminada: ${settledCount} acreditado(s), ${rejectedCount} rechazado(s). Revisa el motivo en el historial.`,
           });
         } else if (networkFailCount > 0) {
           setStatusMsg({
@@ -265,67 +326,170 @@ export default function ComercioScreen({ online }: { online: boolean }) {
         setSyncing(false);
       }
     },
-    [refreshMerchantBalances]
+    [getQueueForMerchant, refreshMerchantBalances]
   );
 
-  const syncPendingVouchers = useCallback(async (merchant?: string) => {
-    if (!navigator.locks) {
-      setStatusMsg({ type: 'warning', text: 'Tus vales están guardados. Abre la app en un navegador con bloqueo entre pestañas para sincronizar.' });
-      return;
-    }
-    await navigator.locks.request('pagoasegurao:merchant-sync:v1', async () => {
-      await syncQueue(merchant);
-      setQueue(sortMerchantQueue(await getMerchantVouchers()));
-    }).catch(() => setStatusMsg({ type: 'error', text: 'No se pudo leer la cola local. Vuelve a abrir la aplicación.' }));
-  }, [syncQueue]);
+  const syncPendingVouchers = useCallback(
+    async (merchant?: string) => {
+      const targetPub = merchant || keyRecordRef.current?.publicKey;
+      if (!targetPub) return;
+      if (!navigator.locks) {
+        await syncQueue(targetPub);
+        setQueue(await getQueueForMerchant(targetPub));
+        return;
+      }
+      await navigator.locks
+        .request('pagoasegurao:merchant-sync:v1', async () => {
+          await syncQueue(targetPub);
+          setQueue(await getQueueForMerchant(targetPub));
+        })
+        .catch(() =>
+          setStatusMsg({ type: 'error', text: 'No se pudo leer la cola local. Vuelve a abrir la aplicación.' })
+        );
+    },
+    [getQueueForMerchant, syncQueue]
+  );
+
+  const activateMerchantProfile = useCallback(
+    async (record: KeyRecord, defaultName: string) => {
+      if (record.profileName) {
+        registerRuntimeActorName(record.publicKey, record.profileName);
+      }
+      await saveKeys('merchant', record);
+      if (record.profileId) {
+        await saveProfileKeys(record.profileId, record);
+      }
+      keyRecordRef.current = record;
+      setKeyRecord(record);
+
+      let savedName = defaultName;
+      try {
+        const stored = localStorage.getItem(`${MERCHANT_NAME_PREFIX}${record.publicKey}`);
+        if (stored !== null && stored.trim().length > 0) {
+          savedName = stored;
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+      setMerchantName(savedName);
+
+      setGeneratedQRA(null);
+      setExpectedChargeUnits(null);
+      try {
+        const savedActive = sessionStorage.getItem(ACTIVE_QRA_STORAGE_KEY);
+        if (savedActive) {
+          const parsed = JSON.parse(savedActive) as { merchant?: string; qrA?: string; expectedUnits?: string };
+          if (parsed.merchant === record.publicKey && parsed.qrA && parsed.expectedUnits) {
+            setGeneratedQRA(parsed.qrA);
+            setExpectedChargeUnits(BigInt(parsed.expectedUnits));
+          }
+        }
+      } catch {
+        // Ignore invalid sessionStorage entry
+      }
+
+      const merchantVouchers = await getQueueForMerchant(record.publicKey);
+      setQueue(merchantVouchers);
+      const previousReceipt = await getLastReceipt();
+      const matchingReceipt =
+        previousReceipt && merchantVouchers.some((v) => v.id === previousReceipt.id)
+          ? previousReceipt
+          : null;
+      const latest = merchantVouchers.reduce<VoucherRecord | undefined>(
+        (last, item) => (!last || item.createdAt > last.createdAt ? item : last),
+        undefined
+      );
+      setLastReceived(matchingReceipt ?? (latest ? { id: latest.id } : null));
+
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        await refreshMerchantBalances(record.publicKey);
+        if (merchantVouchers.some((v) => v.status === 'pendiente')) {
+          await syncPendingVouchers(record.publicKey);
+        }
+      }
+    },
+    [getQueueForMerchant, refreshMerchantBalances, syncPendingVouchers]
+  );
+
+  const handleSelectMerchantProfile = useCallback(
+    async (mode: 'tienda_prueba' | 'custom_merchant') => {
+      setStatusMsg(null);
+      if (mode === 'tienda_prueba') {
+        let record: KeyRecord | undefined;
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          try {
+            const remoteProfiles = await fetchDemoProfilesFromServer();
+            const tienda = remoteProfiles.tienda_prueba;
+            if (tienda) {
+              record = {
+                publicKey: tienda.publicKey,
+                secretKey: tienda.secretKey,
+                profileId: 'tienda_prueba',
+                profileName: 'TIENDA PRUEBA',
+              };
+            }
+          } catch {
+            // Offline fallback
+          }
+        }
+        if (!record) {
+          record = await getProfileKeys('tienda_prueba');
+        }
+        if (!record) {
+          const kp = randomKeypair();
+          record = {
+            publicKey: kp.publicKey(),
+            secretKey: kp.secret(),
+            profileId: 'tienda_prueba',
+            profileName: 'TIENDA PRUEBA',
+          };
+        }
+        setBalances(null);
+        await activateMerchantProfile(record, 'TIENDA PRUEBA');
+        return;
+      }
+
+      let custom = await getProfileKeys('custom_merchant');
+      if (!custom) {
+        const kp = randomKeypair();
+        custom = {
+          publicKey: kp.publicKey(),
+          secretKey: kp.secret(),
+          profileId: 'custom_merchant',
+          profileName: 'Mi Comercio',
+        };
+      }
+      setBalances(null);
+      await activateMerchantProfile(custom, 'Mi Comercio');
+    },
+    [activateMerchantProfile]
+  );
 
   useEffect(() => {
     async function loadComercio() {
       try {
-        let savedKey = await getKeys('merchant');
-        if (!savedKey) {
-          const kp = randomKeypair();
-          savedKey = {
-            publicKey: kp.publicKey(),
-            secretKey: kp.secret(),
-          };
-          await saveKeys('merchant', savedKey);
-        }
-        keyRecordRef.current = savedKey;
-        setKeyRecord(savedKey);
-
-        try {
-          const savedActive = sessionStorage.getItem(ACTIVE_QRA_STORAGE_KEY);
-          if (savedActive) {
-            const parsed = JSON.parse(savedActive) as { merchant?: string; qrA?: string; expectedUnits?: string };
-            if (parsed.merchant === savedKey.publicKey && parsed.qrA && parsed.expectedUnits) {
-              setGeneratedQRA(parsed.qrA);
-              setExpectedChargeUnits(BigInt(parsed.expectedUnits));
-            }
+        const savedKey = await getKeys('merchant');
+        if (savedKey) {
+          const existingQueue = await getQueueForMerchant(savedKey.publicKey);
+          // Upgrade legacy nameless empty merchant to TIENDA PRUEBA automatically when online
+          if (!savedKey.profileId && existingQueue.length === 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+            await handleSelectMerchantProfile('tienda_prueba');
+            return;
           }
-        } catch {
-          // Ignore invalid sessionStorage entry
+          const known = savedKey.profileName || resolveKnownActorName(savedKey.publicKey) || 'TIENDA PRUEBA';
+          await activateMerchantProfile({ ...savedKey, profileName: known }, known);
+          return;
         }
-
-        const allVouchers = sortMerchantQueue(await getMerchantVouchers());
-        setQueue(allVouchers);
-        const previousReceipt = await getLastReceipt();
-        const latest = allVouchers.reduce<VoucherRecord | undefined>(
-          (last, item) => !last || item.createdAt > last.createdAt ? item : last, undefined);
-        setLastReceived(previousReceipt ?? (latest ? { id: latest.id } : null));
-
-        if (typeof navigator === 'undefined' || navigator.onLine) {
-          await refreshMerchantBalances(savedKey.publicKey);
-          if (allVouchers.some((v) => v.status === 'pendiente')) {
-            await syncPendingVouchers(savedKey.publicKey);
-          }
-        }
-      } catch (e) {
-        setStatusMsg({ type: 'error', text: 'No se pudo abrir el almacenamiento local del comercio. Revisa los permisos del navegador.' });
+        await handleSelectMerchantProfile('tienda_prueba');
+      } catch {
+        setStatusMsg({
+          type: 'error',
+          text: 'No se pudo abrir el almacenamiento local del comercio. Revisa los permisos del navegador.',
+        });
       }
     }
-    loadComercio();
-  }, [refreshMerchantBalances, syncPendingVouchers]);
+    void loadComercio();
+  }, [activateMerchantProfile, getQueueForMerchant, handleSelectMerchantProfile]);
 
   useEffect(() => {
     if (!queue.some((v) => v.status === 'pendiente')) return;
@@ -338,20 +502,33 @@ export default function ComercioScreen({ online }: { online: boolean }) {
   useEffect(() => {
     const handleOnline = () => {
       if (keyRecord) {
-        refreshMerchantBalances(keyRecord.publicKey);
-        syncPendingVouchers(keyRecord.publicKey);
+        void refreshMerchantBalances(keyRecord.publicKey);
+        void syncPendingVouchers(keyRecord.publicKey);
       }
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, [keyRecord, refreshMerchantBalances, syncPendingVouchers]);
 
-  const awaitingHash = queue.some(v => v.status === 'pendiente' && v.txHash);
+  const awaitingHash = queue.some((v) => v.status === 'pendiente' && v.txHash);
   useEffect(() => {
     if (!online || !awaitingHash) return;
-    const timer = window.setTimeout(() => { void syncPendingVouchers(); }, 8000);
+    const timer = window.setTimeout(() => {
+      void syncPendingVouchers();
+    }, 6000);
     return () => clearTimeout(timer);
   }, [online, awaitingHash, queue, syncPendingVouchers]);
+
+  const handleMerchantNameChange = (nextName: string) => {
+    setMerchantName(nextName);
+    if (keyRecord) {
+      try {
+        localStorage.setItem(`${MERCHANT_NAME_PREFIX}${keyRecord.publicKey}`, nextName);
+      } catch {
+        // Ignore storage limits
+      }
+    }
+  };
 
   const handleCopy = async (text: string, id: string) => {
     try {
@@ -419,7 +596,9 @@ export default function ComercioScreen({ online }: { online: boolean }) {
         ACTIVE_QRA_STORAGE_KEY,
         JSON.stringify({ merchant: keyRecord.publicKey, qrA: qra, expectedUnits: units.toString() })
       );
-    } catch {}
+    } catch {
+      // Ignore storage limits
+    }
     setStatusMsg(null);
   };
 
@@ -485,9 +664,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
     // An offline cache can describe an older vault; only a live limit can reject a voucher.
     const currentNowSec = Math.floor(Date.now() / 1000);
     const enforceableVaultExpiry =
-      vaultInfo && fetchedLiveVault
-        ? BigInt(vaultInfo.expiresAt)
-        : undefined;
+      vaultInfo && fetchedLiveVault ? BigInt(vaultInfo.expiresAt) : undefined;
     const vaultExpiryCheck = validateVoucherVaultExpiry(payload.expiry, enforceableVaultExpiry);
     if (!vaultExpiryCheck.valid) {
       setStatusMsg({
@@ -497,7 +674,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       return;
     }
 
-    const existingQueue = await getMerchantVouchers();
+    const existingQueue = await getQueueForMerchant(keyRecord.publicKey);
     const { exceedingWarning: highRiskWarning } = evaluateClientExposure(
       payload.signerAddress,
       payload.amount,
@@ -515,6 +692,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       id: `merchant-val-${payload.signerAddress}-${payload.nonce}`,
       signer: payload.signerAddress,
       merchant: keyRecord.publicKey,
+      merchantName: merchantName || 'TIENDA PRUEBA',
       amount: payload.amount.toString(),
       nonce: payload.nonce.toString(),
       expiry: payload.expiry.toString(),
@@ -528,7 +706,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
     if (saved.status === 'over-limit') {
       setStatusMsg({
         type: 'error',
-        text: `Este comercio solo puede aceptar ${formatSoles(saved.available)} más en vales pendientes de tu cuenta. Ajusta el monto o usa otro método de pago.`,
+        text: `Este comercio solo puede aceptar ${formatSoles(saved.available)} más en vales pendientes de este cliente. Ajusta el monto o liquida en línea.`,
       });
       return;
     }
@@ -536,7 +714,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       setStatusMsg({ type: 'warning', text: 'Este vale ya está en tu historial de cobros.' });
       return;
     }
-    const updatedQueue = sortMerchantQueue(await getMerchantVouchers());
+    const updatedQueue = await getQueueForMerchant(keyRecord.publicKey);
     setQueue(updatedQueue);
 
     setLastReceived(receipt);
@@ -545,7 +723,9 @@ export default function ComercioScreen({ online }: { online: boolean }) {
     setExpectedChargeUnits(null);
     try {
       sessionStorage.removeItem(ACTIVE_QRA_STORAGE_KEY);
-    } catch {}
+    } catch {
+      // Ignore storage limits
+    }
     setStatusMsg(null);
 
     if (typeof navigator !== 'undefined' && navigator.onLine) {
@@ -560,16 +740,24 @@ export default function ComercioScreen({ online }: { online: boolean }) {
       setStatusMsg({ type: 'error', text: error instanceof Error ? error.message : 'No pudimos reactivar el vale.' });
       return;
     }
-    const updated = sortMerchantQueue(await getMerchantVouchers());
-    setQueue(updated);
     if (keyRecord) {
+      const updated = await getQueueForMerchant(keyRecord.publicKey);
+      setQueue(updated);
       await syncPendingVouchers(keyRecord.publicKey);
     }
   };
 
   const pendingQueue = queue.filter((v) => v.status === 'pendiente');
-  const totalPendiente = pendingQueue.reduce((acc, v) => acc + BigInt(v.amount), 0n);
   const nextPendingUrgency = pendingQueue.length > 0 ? getVoucherUrgency(pendingQueue[0].expiry, nowSec) : null;
+  const storeAcct = computeMerchantAccounting(balances?.balance, queue);
+  const activeMerchantLabel =
+    merchantName.trim() ||
+    keyRecord?.profileName ||
+    (keyRecord ? resolveKnownActorName(keyRecord.publicKey) : null) ||
+    'TIENDA PRUEBA';
+  const isTiendaPrueba =
+    keyRecord?.profileId === 'tienda_prueba' ||
+    (keyRecord ? resolveKnownActorName(keyRecord.publicKey) === 'TIENDA PRUEBA' : false);
 
   return (
     <div className="comercio-container">
@@ -598,7 +786,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
 
       {keyRecord && (
         <>
-          {/* Merchant Account Activation Warning */}
+          {/* Merchant Account Activation Warning (only if custom unactivated merchant) */}
           {balances && !balances.hasTrustline && (
             <div className="card activation-card">
               <div className="card-header">
@@ -610,25 +798,145 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                   (Friendbot + trustline). Solo se hace una vez con internet.
                 </p>
               </div>
-              <button
-                className="btn btn-primary btn-block"
-                onClick={handleActivarComercio}
-                disabled={activating}
-              >
+              <button className="btn btn-primary btn-block" onClick={() => void handleActivarComercio()} disabled={activating}>
                 <RefreshCw size={16} className={activating ? 'spin' : ''} />
                 {activating ? 'Activando en Stellar Testnet...' : 'Activar cuenta de comercio en Testnet'}
               </button>
             </div>
           )}
 
-          {lastReceived && <ReceiptStatus receipt={lastReceived}
-            voucher={queue.find(v => v.id === lastReceived.id)} online={online} />}
+          {lastReceived && (
+            <ReceiptStatus
+              receipt={lastReceived}
+              voucher={queue.find((v) => v.id === lastReceived.id)}
+              online={online}
+            />
+          )}
 
-          {/* QR-A Display (shown above form so it fits immediately on screen) */}
+          {/* Top Cash Register & Balance Card for TIENDA PRUEBA */}
+          <div className="card merchant-header-card">
+            <div className="profile-switcher-bar" role="group" aria-label="Elegir comercio">
+              <span className="profile-switcher-label">Comercio:</span>
+              <button
+                type="button"
+                className={`profile-pill ${isTiendaPrueba ? 'active' : ''}`}
+                disabled={syncing}
+                onClick={() => void handleSelectMerchantProfile('tienda_prueba')}
+              >
+                🏪 TIENDA PRUEBA
+              </button>
+              <button
+                type="button"
+                className={`profile-pill ${!isTiendaPrueba ? 'active' : ''}`}
+                disabled={syncing}
+                onClick={() => void handleSelectMerchantProfile('custom_merchant')}
+              >
+                Otro comercio
+              </button>
+            </div>
+
+            <div className="vault-header">
+              <span className="badge badge-merchant">
+                <Store size={14} /> {activeMerchantLabel}
+              </span>
+              <div className="address-actions">
+                <button
+                  type="button"
+                  className="btn-chip"
+                  aria-label={`Copiar dirección del comercio ${activeMerchantLabel}`}
+                  onClick={() => void handleCopy(keyRecord.publicKey, 'merchant-addr')}
+                  title={keyRecord.publicKey}
+                >
+                  {keyRecord.publicKey.slice(0, 6)}...{keyRecord.publicKey.slice(-4)}
+                  {copiedId === 'merchant-addr' ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+                <span className="visually-hidden" role="status">
+                  {copiedId === 'merchant-addr' ? 'Dirección copiada' : ''}
+                </span>
+                <a
+                  href={`${TESTNET_CONFIG.explorerBase}/account/${keyRecord.publicKey}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="link-explorer"
+                  aria-label="Ver cuenta en Stellar"
+                  title="Ver cuenta en stellar.expert"
+                >
+                  <ExternalLink size={13} />
+                </a>
+              </div>
+            </div>
+
+            {/* Live Total Cash Register Banner */}
+            <div className="merchant-total-banner">
+              <div>
+                <span className="stat-label">Total en caja ({activeMerchantLabel})</span>
+                <span className="accounting-sub">Suma de saldo acreditado + vales sin señal</span>
+              </div>
+              <span className="merchant-total-val">
+                {balances ? `S/ ${formatStroops(storeAcct.totalRegisterStroops)}` : `S/ ${formatStroops(storeAcct.pendingOfflineStroops)}`}
+              </span>
+            </div>
+
+            <div className="merchant-stats-grid">
+              <div className="accounting-box accounting-box-earned">
+                <span className="accounting-label">Acreditado en Stellar:</span>
+                <span className="accounting-value earned">
+                  {balances ? formatSoles(storeAcct.creditedStellarStroops) : '—'} <small>tPEN</small>
+                </span>
+                <span className="accounting-sub">
+                  {storeAcct.settledCount > 0
+                    ? `${storeAcct.settledCount} cobro(s) liquidado(s)`
+                    : 'Saldo firme en cuenta'}
+                </span>
+              </div>
+
+              <div className="accounting-box accounting-box-pending">
+                <span className="accounting-label">Por cobrar (sin señal):</span>
+                <span className="accounting-value pending">
+                  {storeAcct.pendingOfflineStroops > 0n
+                    ? `+ S/ ${formatStroops(storeAcct.pendingOfflineStroops)}`
+                    : 'S/ 0.00'}{' '}
+                  <small>tPEN</small>
+                </span>
+                <span className="accounting-sub">
+                  {storeAcct.pendingCount > 0
+                    ? `${storeAcct.pendingCount} vale(s) guardado(s)`
+                    : '0 vales pendientes'}
+                </span>
+              </div>
+            </div>
+
+            <div className="btn-group mt-10">
+              <button
+                className="btn btn-primary btn-block"
+                onClick={() => void syncPendingVouchers(keyRecord.publicKey)}
+                disabled={syncing || storeAcct.pendingOfflineStroops === 0n}
+              >
+                <RefreshCw size={15} className={syncing ? 'spin' : ''} />
+                {syncing
+                  ? 'Acreditando en Stellar...'
+                  : storeAcct.pendingOfflineStroops > 0n
+                  ? `Cobrar + S/ ${formatStroops(storeAcct.pendingOfflineStroops)} en Stellar`
+                  : 'Sin vales pendientes por cobrar'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void refreshMerchantBalances(keyRecord.publicKey)}
+                aria-label="Actualizar saldo de la tienda"
+                title="Actualizar saldo de Stellar Testnet"
+              >
+                <RefreshCw size={15} />
+              </button>
+            </div>
+          </div>
+
+          {/* QR-A Display */}
           {generatedQRA && (
             <div className="card qra-card">
               <div className="card-header">
                 <ExchangeHeading turn="comercio" />
+                <p className="payment-recipient">{activeMerchantLabel}</p>
                 <h2 className="charge-amount">
                   {expectedChargeUnits ? formatSoles(expectedChargeUnits) : `S/ ${amountInput}`}
                 </h2>
@@ -651,7 +959,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                   <button
                     type="button"
                     className="btn btn-secondary btn-block"
-                    onClick={() => handleCopy(generatedQRA, 'qra-code')}
+                    onClick={() => void handleCopy(generatedQRA, 'qra-code')}
                   >
                     {copiedId === 'qra-code' ? <Check size={16} /> : <Copy size={16} />}
                     {copiedId === 'qra-code' ? 'Copiado' : 'Copiar código de cobro'}
@@ -664,7 +972,9 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                       setExpectedChargeUnits(null);
                       try {
                         sessionStorage.removeItem(ACTIVE_QRA_STORAGE_KEY);
-                      } catch {}
+                      } catch {
+                        // Ignore storage limits
+                      }
                     }}
                   >
                     Cancelar
@@ -675,123 +985,60 @@ export default function ComercioScreen({ online }: { online: boolean }) {
           )}
 
           {/* Charge Form */}
-          {!generatedQRA && <div className="card">
-            <div className="card-header">
-              <Coins size={20} className="inline-icon" />
-              <h3>¿Cuánto vas a cobrar?</h3>
-            </div>
-
-            <form id="formulario-cobro" onSubmit={handleGenerarCobro} className="form-vertical">
-              <div className="form-group">
-                <label htmlFor="merchant-name">Nombre del comercio (opcional)</label>
-                <input id="merchant-name" className="input-text" maxLength={24}
-                  value={merchantName} onChange={(event) => setMerchantName(event.target.value)} />
+          {!generatedQRA && (
+            <div className="card">
+              <div className="card-header">
+                <Coins size={20} className="inline-icon" />
+                <h3>¿Cuánto vas a cobrar en {activeMerchantLabel}?</h3>
               </div>
-              <div className="form-group">
-                <label htmlFor="charge-amount">Monto en soles de prueba</label>
-                <div className="input-with-symbol">
-                  <span className="symbol">S/</span>
+
+              <form id="formulario-cobro" onSubmit={handleGenerarCobro} className="form-vertical">
+                <div className="form-group">
+                  <label htmlFor="merchant-name">Nombre visible para el cliente</label>
                   <input
-                    type="text"
-                    inputMode="decimal"
-                    id="charge-amount"
-                    value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
-                    className="input-text input-large"
-                    required
+                    id="merchant-name"
+                    className="input-text"
+                    maxLength={24}
+                    value={merchantName}
+                    onChange={(event) => handleMerchantNameChange(event.target.value)}
                   />
                 </div>
-                <div className="preset-chips">
-                  {PRESET_AMOUNTS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      className={`preset-chip ${amountInput === preset ? 'active' : ''}`}
-                      onClick={() => setAmountInput(preset)}
-                    >
-                      S/ {preset}
-                    </button>
-                  ))}
+                <div className="form-group">
+                  <label htmlFor="charge-amount">Monto a cobrar en Soles (S/)</label>
+                  <div className="input-with-symbol">
+                    <span className="symbol">S/</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      id="charge-amount"
+                      value={amountInput}
+                      onChange={(e) => setAmountInput(e.target.value)}
+                      className="input-text input-large"
+                      required
+                    />
+                  </div>
+                  <div className="preset-chips">
+                    {PRESET_AMOUNTS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className={`preset-chip ${amountInput === preset ? 'active' : ''}`}
+                        onClick={() => setAmountInput(preset)}
+                      >
+                        S/ {preset}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
 
-              <div className="btn-group">
-                <button type="submit" className="btn btn-primary btn-block">
-                  <QrCode size={18} /> Mostrar mi QR de cobro
-                </button>
-
-              </div>
-            </form>
-          </div>}
-
-          {/* Header Card */}
-          <div className="card merchant-header-card">
-            <div className="vault-header">
-              <span className="badge badge-merchant">
-                <Store size={14} /> Modo Comercio
-              </span>
-              <div className="address-actions">
-                <button
-                  type="button"
-                  className="btn-chip"
-                  aria-label={`Copiar dirección del comercio ${keyRecord.publicKey.slice(0, 6)}…${keyRecord.publicKey.slice(-4)}`}
-                  onClick={() => handleCopy(keyRecord.publicKey, 'merchant-addr')}
-                  title={keyRecord.publicKey}
-                >
-                  {keyRecord.publicKey.slice(0, 6)}...{keyRecord.publicKey.slice(-4)}
-                  {copiedId === 'merchant-addr' ? <Check size={12} /> : <Copy size={12} />}
-                </button>
-                <span className="visually-hidden" role="status">
-                  {copiedId === 'merchant-addr' ? 'Dirección copiada' : ''}
-                </span>
-                <a
-                  href={`${TESTNET_CONFIG.explorerBase}/account/${keyRecord.publicKey}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="link-explorer"
-                  aria-label="Ver cuenta en Stellar"
-                  title="Ver cuenta en stellar.expert"
-                >
-                  <ExternalLink size={13} />
-                </a>
-              </div>
+                <div className="btn-group">
+                  <button type="submit" className="btn btn-primary btn-block">
+                    <QrCode size={18} /> Mostrar QR de cobro ({formatSoles(parseAmountToStroops(amountInput) ?? 0n)})
+                  </button>
+                </div>
+              </form>
             </div>
-
-            <div className="merchant-stats-grid">
-              <div className="stat-card">
-                <span className="stat-label">Saldo en Stellar:</span>
-                <span className="stat-value-sm">
-                  {balances ? formatSoles(parseAmountToStroops(balances.balance) ?? 0n) : '—'} <small>tPEN</small>
-                </span>
-              </div>
-              <div className="stat-card">
-                <span className="stat-label">Pendiente por liquidar:</span>
-                <span className="stat-value-sm pending-val">
-                  S/ {formatStroops(totalPendiente)} <small>tPEN</small>
-                </span>
-              </div>
-            </div>
-
-            <div className="btn-group mt-10">
-              <button
-                className="btn btn-primary btn-block"
-                onClick={() => syncPendingVouchers(keyRecord.publicKey)}
-                disabled={syncing || totalPendiente === 0n}
-              >
-                <RefreshCw size={15} className={syncing ? 'spin' : ''} />
-                {syncing ? 'Liquidando en Stellar...' : 'Cobrar vales pendientes'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => refreshMerchantBalances(keyRecord.publicKey)}
-                aria-label="Actualizar saldo"
-                title="Actualizar saldo de Stellar Testnet"
-              >
-                <RefreshCw size={15} />
-              </button>
-            </div>
-          </div>
+          )}
 
           {/* Scanner Modal for QR-B */}
           {scanningQRB && (
@@ -800,7 +1047,14 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                 title="Escanear el vale del cliente"
                 trigger={scanTrigger.current}
                 expectedPrefix="SSV1."
-                onScan={code => { void handleScanQRBResult(code).catch(() => setStatusMsg({ type: 'error', text: 'No pudimos completar la lectura. Revisa el historial antes de reintentar.' })); }}
+                onScan={(code) => {
+                  void handleScanQRBResult(code).catch(() =>
+                    setStatusMsg({
+                      type: 'error',
+                      text: 'No pudimos completar la lectura. Revisa el historial antes de reintentar.',
+                    })
+                  );
+                }}
                 onClose={() => setScanningQRB(false)}
               />
             </Suspense>
@@ -810,7 +1064,9 @@ export default function ComercioScreen({ online }: { online: boolean }) {
           <div className="card">
             <div className="history-header">
               <Clock size={18} />
-              <h4 tabIndex={-1} id="historial-comercio">Historial de cobros ({queue.length})</h4>
+              <h4 tabIndex={-1} id="historial-comercio">
+                Ventas recibidas en {activeMerchantLabel} ({queue.length})
+              </h4>
             </div>
 
             {pendingQueue.length > 0 && nextPendingUrgency && (
@@ -822,16 +1078,19 @@ export default function ComercioScreen({ online }: { online: boolean }) {
 
             {queue.length === 0 ? (
               <div className="text-center">
-                <p className="subtext">Aún no has recibido vales.</p>
+                <p className="subtext">Aún no has recibido pagos en esta tienda.</p>
                 {!generatedQRA && (
-                  <a className="btn btn-secondary" href="#formulario-cobro"
+                  <a
+                    className="btn btn-secondary"
+                    href="#formulario-cobro"
                     onClick={(event) => {
                       const amount = document.getElementById('charge-amount');
                       if (amount instanceof HTMLInputElement) {
                         event.preventDefault();
                         amount.focus();
                       }
-                    }}>
+                    }}
+                  >
                     Generar cobro
                   </a>
                 )}
@@ -844,20 +1103,20 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                     <li key={v.id} className="queue-item queue-item-col">
                       <div className="queue-item-top">
                         <div className="queue-item-info">
-                          <span className="item-amount">+ {formatSoles(v.amount)}</span>
+                          <span className="item-amount accounting-value earned">+ {formatSoles(v.amount)}</span>
                           <span className="item-client">
-                            De: {v.signer.slice(0, 6)}...{v.signer.slice(-4)} ·{' '}
+                            De: <strong>{formatActorDisplay(v.signer)}</strong> ·{' '}
                             {new Date(v.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                           {urgency && (
-                            <span className={`urgency-badge urgency-${urgency.level}`}>Hora del teléfono · {urgency.label}</span>
+                            <span className={`urgency-badge urgency-${urgency.level}`}>
+                              Hora del teléfono · {urgency.label}
+                            </span>
                           )}
                         </div>
 
                         <div className="queue-item-status">
-                          <span className={`status-badge status-${v.status}`}>
-                            {receiptHeading(v)}
-                          </span>
+                          <span className={`status-badge status-${v.status}`}>{receiptHeading(v)}</span>
                           {v.txHash && (
                             <a
                               href={`${TESTNET_CONFIG.explorerBase}/tx/${v.txHash}`}
@@ -879,7 +1138,7 @@ export default function ComercioScreen({ online }: { online: boolean }) {
                           <button
                             type="button"
                             className="btn-chip"
-                            onClick={() => handleRetryVoucher(v.id)}
+                            onClick={() => void handleRetryVoucher(v.id)}
                             disabled={syncing}
                           >
                             Reintentar

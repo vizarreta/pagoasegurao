@@ -29,5 +29,31 @@
     "merchant": "https://stellar.expert/explorer/testnet/account/GCSD7CZCBK6ULDSKRXLHPKIAI3AQDJDCHBA2OPLAOOPVL3RP345RSRDN",
     "openVaultTx": "https://stellar.expert/explorer/testnet/tx/68bf3d6d1a421160da42c040cbde3e2ece4c4ef643c29708221a60a54c862f7f",
     "redeemTx": "https://stellar.expert/explorer/testnet/tx/5a8211322cfae48ed1a68b12dc8002a5cb8bc7cae97e8ca3f66b19ccfcfa9144"
+  },
+  "demoProfiles": {
+    "gustavo": {
+      "id": "gustavo",
+      "name": "GUSTAVO",
+      "role": "cliente",
+      "publicKey": "GAUFX5RYTKYY4BLNGQADHVXGP5NAJRJ2EF2WQT5O2XORF2GAZWESTIWT",
+      "initialVaultBalance": "1000000000",
+      "maxPerVoucher": "500000000",
+      "openVaultTx": "c9958cfdf6e27fc48d3576b0d77bf7ae781e828a2cb734be8950b84f493c8b16"
+    },
+    "carlos": {
+      "id": "carlos",
+      "name": "CARLOS",
+      "role": "cliente",
+      "publicKey": "GBFAXKESSKU5YIRYX7JMXNEXIFIKHD7RLOUBBKTJTKMJJM4AJJTXGZ3Z",
+      "initialVaultBalance": "1000000000",
+      "maxPerVoucher": "500000000",
+      "openVaultTx": "079d64ab9563c05270bfe1b226395dc8d1ea148caa3f122e513fad3977efba71"
+    },
+    "tienda_prueba": {
+      "id": "tienda_prueba",
+      "name": "TIENDA PRUEBA",
+      "role": "comercio",
+      "publicKey": "GDKOQP7XNUONSWZRMGWXGPY4OZHXEIKKIBNWFNCJ45U4VHKNZQR2N7ND"
+    }
   }
 }

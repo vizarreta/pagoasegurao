@@ -52,6 +52,8 @@ function realDevApiPlugin(): Plugin {
           if (pathname.startsWith('/api/vault/')) {
             query.signer = decodeURIComponent(pathname.slice('/api/vault/'.length));
           }
+        } else if (pathname === '/api/demo-profiles') {
+          handlerPath = path.resolve(__dirname, '..', 'api', 'demo-profiles.ts');
         }
 
         if (!handlerPath) {
