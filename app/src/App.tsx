@@ -45,8 +45,8 @@ export default function App() {
         <div className="brand-group">
           <div className="brand-logo">
             <img
-              src="/logo-mark.png"
-              alt="Emblema PagoAsegurao"
+              src="/pagoasegurao-brand.png"
+              alt=""
               className="brand-logo-img"
               width={42}
               height={42}
