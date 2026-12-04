@@ -15,7 +15,7 @@ import {
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { buildCanonicalMessage } from '../app/src/lib/stellar';
+import { buildCanonicalMessage, parseAmountToStroops, formatStroops } from '../app/src/lib/stellar';
 
 const RPC_URL = process.env.STELLAR_RPC_URL || 'https://soroban-testnet.stellar.org';
 const HORIZON_URL = 'https://horizon-testnet.stellar.org';
@@ -399,10 +399,12 @@ async function main() {
   const redeemRes = await sendSorobanTx(server, redeemTx, relayer, 'redeem patrocinado por Relayer (S/ 15.00 tPEN)');
   const redeemTxHash = redeemRes.hash;
 
-  // Verify on-chain state after redeem
+  // Verify on-chain state after redeem (pure BigInt stroops — no float math)
   const merchantBalAfter = await getTokenBalance(merchantKp.publicKey(), ASSET_CODE, issuer.publicKey());
   console.log(`  ✓ Saldo comercio en Horizon: S/ ${merchantBalBefore} -> S/ ${merchantBalAfter} (${ASSET_CODE})`);
-  if (Number(merchantBalAfter) - Number(merchantBalBefore) !== 15) {
+  const beforeStroops = parseAmountToStroops(merchantBalBefore) ?? 0n;
+  const afterStroops = parseAmountToStroops(merchantBalAfter) ?? 0n;
+  if (afterStroops - beforeStroops !== 150_000_000n) {
     throw new Error(`El saldo del comercio no aumentó en 15 ${ASSET_CODE} (${merchantBalBefore} -> ${merchantBalAfter})`);
   }
 
@@ -426,8 +428,9 @@ async function main() {
     throw new Error('Error leyendo get_vault tras redeem');
   }
   const vaultNative = scValToNative(vaultSim.result.retval);
-  console.log(`  ✓ Saldo bóveda on-chain restante: S/ ${Number(vaultNative.balance) / 1e7} ${ASSET_CODE} (esperado: 85)`);
-  if (BigInt(vaultNative.balance) !== 850_000_000n) {
+  const remainingStroops = BigInt(vaultNative.balance);
+  console.log(`  ✓ Saldo bóveda on-chain restante: S/ ${formatStroops(remainingStroops)} ${ASSET_CODE} (esperado: 85.00)`);
+  if (remainingStroops !== 850_000_000n) {
     throw new Error(`Saldo inesperado en bóveda: ${vaultNative.balance}`);
   }
 

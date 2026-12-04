@@ -22,14 +22,26 @@ const DEFAULT_DEPLOYMENT = {
   horizonUrl: 'https://horizon-testnet.stellar.org',
   assetCode: 'tPEN',
   assetSymbol: 'S/',
-  issuer: 'GD623ITJWCKKW273MPHDQPL7AAKKLS7COUSGRXDSP7UWTIOPEMQL3GIV',
-  tokenContractId: 'CDSWIWMX6CCOAGJSLEYFKTNN2BPWI3OKF3CFGZQBOSTAJ2FIGJHFDLWK',
-  contractId: 'CDM5ZV7D2WSFK2D452KOB26FSURACWVCM4E7ZSWWBAC6LQ7DU6YHQR4J',
-  relayerAccount: 'GCNR7PQ3X7ELNJWAYTRD5BFZ7C77Y2YAQ3NRAO7UBPG7ESXGOHJL7UGG',
+  issuer: 'GDX4ZNACYNYJFY2QK6P7BKSF5UTDUYFY6J5VLRHMEN2H76KSN6N3AWYL',
+  tokenContractId: 'CDUBDTM5Z3Y3OKKQ5BIKEP4XHW2WTHS6AUB4N2LMN6TOZQDAL2WPX5HF',
+  contractId: 'CBN3IA2RTALIPVI6MJYTKZF7WZ27INFDBCGGHLJJM4BTXXB5YGA7OURH',
+  relayerAccount: 'GDTAPYWCT4VCDKAQ7NUI6E5NQ6DYXDX5AV7OUF7ACQ6JO575ZMRPKBQV',
   explorerBase: 'https://stellar.expert/explorer/testnet',
 };
 
-const d = (testnetDeployment || {}) as Record<string, any>;
+interface TestnetDeploymentJson {
+  networkPassphrase?: string;
+  rpcUrl?: string;
+  horizonUrl?: string;
+  assetCode?: string;
+  assetSymbol?: string;
+  issuer?: string;
+  tokenContractId?: string;
+  contractId?: string;
+  relayerAccount?: string;
+}
+
+const d: TestnetDeploymentJson = testnetDeployment || {};
 
 export const NETWORK_PASSPHRASE = d.networkPassphrase || DEFAULT_DEPLOYMENT.networkPassphrase;
 export const RPC_URL = d.rpcUrl || DEFAULT_DEPLOYMENT.rpcUrl;

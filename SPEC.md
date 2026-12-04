@@ -41,7 +41,7 @@ FASE ONLINE (liquidación)
 - Un vale solo se paga una vez (nonce único en almacenamiento persistente).
 - Solo se paga al comercio que figura en el vale (`voucher.merchant`).
 - Nunca se paga más que el saldo de la bóveda (`vault.balance >= amount`).
-- Un vale con firma inválida, vencido (`now > voucher.expiry` o `voucher.expiry > vault.expires_at`), monto inválido o por encima del tope por vale se rechaza.
+- Un vale con firma inválida, vencido (`now >= voucher.expiry` o `voucher.expiry > vault.expires_at`), monto inválido o por encima del tope por vale se rechaza.
 - El dueño no puede retirar fondos antes del vencimiento de la bóveda (`now < vault.expires_at`), así que los fondos apartados siguen disponibles para liquidar.
 
 **Riesgo residual (documentarlo en el README, no esconderlo):**
@@ -137,7 +137,7 @@ msg = "PAGOASEGURAO1" (ASCII, 13 bytes)
 ### 4.5 Orden de validación en `redeem`
 
 1. El nonce no fue usado (`!has(Used(signer, nonce))`).
-2. `ledger.timestamp() <= voucher.expiry` y `voucher.expiry <= vault.expires_at`.
+2. `ledger.timestamp() < voucher.expiry` y `voucher.expiry <= vault.expires_at`.
 3. `0 < amount <= vault.max_per_voucher`.
 4. Firma Ed25519 válida (`ed25519_verify`, que aborta/panic si falla).
 5. `vault.balance >= amount`.
@@ -153,10 +153,10 @@ msg = "PAGOASEGURAO1" (ASCII, 13 bytes)
 
 ### 4.7 Pruebas obligatorias (`cargo test` y `pnpm test:app`)
 
-**Contrato Rust (21 pruebas en `contracts/pagoasegurao/src/test.rs`):**
-1–10. Flujo feliz, doble canje, firma alterada, otra clave, vale vencido, comercio distinto, monto mayor al tope, fondos insuficientes sin alterar estado, ciclo `close_vault`, vale de otro contrato.
-11. **Vector de prueba compartido (`test-vectors/voucher.json`):** leído directamente por Rust vía `include_str!` y verificado en TypeScript por `scripts/verify-vector.ts` y `app/src/lib/__tests__/pagoasegurao.test.ts`.
-12–21. Autorización en `close_vault` y `top_up`, expiración pasada al abrir, `voucher.expiry > vault.expires_at`, `max_per_voucher > amount`, monto cero en `open_vault`/`redeem`, `top_up` tras expiración o sobre bóveda inexistente y doble `initialize`.
+**Contrato Rust (22 pruebas en `contracts/pagoasegurao/src/test.rs`):**
+1–11. Flujo feliz, canje de dos comercios en orden inverso, doble canje, firma alterada, otra clave, vale vencido en el timestamp exacto, comercio distinto, monto mayor al tope, fondos insuficientes sin alterar estado, ciclo `close_vault`, vale de otro contrato.
+12. **Vector de prueba compartido (`test-vectors/voucher.json`):** leído directamente por Rust vía `include_str!` y verificado en TypeScript por `scripts/verify-vector.ts` y `app/src/lib/__tests__/pagoasegurao.test.ts`.
+13–22. Autorización en `close_vault` y `top_up`, expiración pasada al abrir, `voucher.expiry > vault.expires_at`, `max_per_voucher > amount`, monto cero en `open_vault`/`redeem`, `top_up` tras expiración o sobre bóveda inexistente y doble `initialize`.
 
 **App TypeScript (9 pruebas en `app/src/lib/__tests__/pagoasegurao.test.ts`):**
 - Aritmética exacta `BigInt` stroops (sin floats), tabla compartida `#1`–`#11`, `QR-A`/`QR-B`, verificación offline (incluyendo `voucher.expiry <= vault.expires_at`), exposición acumulada offline, urgencia en cola y vector compartido.
@@ -270,7 +270,7 @@ Entrega final de la Buildathon: **viernes 4 de diciembre de 2026** (meta interna
 - [x] Arquitectura: contrato, app, relayer.
 - [x] Cómo ejecutarlo (paso a paso, desde cero).
 - [x] **ID del contrato y direcciones en testnet**, con enlaces a stellar.expert.
-- [ ] Integrantes *(falta enlace GitHub de Gustavo Alexander Flores Vera)*.
+- [x] Integrantes (`@vizarreta` y `@Gustavo99400`).
 - [x] **Uso de IA y de código previo o de terceros** (qué partes, cómo se revisó).
 - [x] Limitaciones conocidas (sección 3).
 - [ ] Enlaces: app desplegada (`https://pagoasegurao.vercel.app` listo), video demo *(pendiente grabar y enlazar)*.

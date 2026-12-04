@@ -171,10 +171,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       explorerUrl: `https://stellar.expert/explorer/testnet/tx/${sendRes.hash}`,
       message: '¡S/ 200.00 (200 tPEN de prueba, sin valor económico) acreditados en Stellar Testnet!',
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return res.status(500).json({
       ok: false,
-      error: err?.message || 'Error en el faucet de Stellar Testnet.',
+      error: err instanceof Error ? err.message : 'Error en el faucet de Stellar Testnet.',
     });
   }
 }

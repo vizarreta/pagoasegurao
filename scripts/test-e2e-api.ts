@@ -124,7 +124,7 @@ async function main() {
     query: { signer: clientKp.publicKey() },
   });
   assert(vRes.statusCode === 200 && vRes.body.exists && vRes.body.vault.balance === '800000000', `vault query failed: ${JSON.stringify(vRes)}`);
-  console.log(`   ✓ /api/vault confirmó saldo: S/ ${Number(vRes.body.vault.balance) / 1e7}, tope: S/ ${Number(vRes.body.vault.maxPerVoucher) / 1e7}`);
+  console.log(`   ✓ /api/vault confirmó saldo: S/ ${formatStroops(BigInt(vRes.body.vault.balance))}, tope: S/ ${formatStroops(BigInt(vRes.body.vault.maxPerVoucher))}`);
 
   // 5. Offline QR-A -> QR-B -> Local Ed25519 verification
   console.log('5. Simulando Fase Offline (QR-A -> QR-B -> verificación Ed25519 local sin red)...');

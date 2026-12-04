@@ -89,10 +89,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       balances,
       syncedAt: Date.now(),
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return res.status(500).json({
       ok: false,
-      error: err?.message || 'Error al consultar la bóveda en Stellar Testnet.',
+      error: err instanceof Error ? err.message : 'Error al consultar la bóveda en Stellar Testnet.',
     });
   }
 }
