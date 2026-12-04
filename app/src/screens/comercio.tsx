@@ -936,14 +936,17 @@ export default function ComercioScreen({ online }: { online: boolean }) {
             <div className="card qra-card">
               <div className="card-header">
                 <ExchangeHeading turn="comercio" />
-                <p className="payment-recipient">{activeMerchantLabel}</p>
+                <p className="payment-recipient">
+                  <img src="/logo-mark.png" alt="" className="inline-brand-mark" width={20} height={20} />{' '}
+                  {activeMerchantLabel}
+                </p>
                 <h2 className="charge-amount">
                   {expectedChargeUnits ? formatSoles(expectedChargeUnits) : `S/ ${amountInput}`}
                 </h2>
               </div>
 
               <div className="qr-wrapper">
-                <QRCodeSVG value={generatedQRA} size={220} level="L" fgColor="#0F172A" marginSize={4} />
+                <QRCodeSVG value={generatedQRA} size={220} level="L" fgColor="#31014B" bgColor="#FFFFFF" marginSize={4} />
               </div>
 
               <div className="qra-actions">

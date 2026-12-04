@@ -1,6 +1,6 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
 import { TESTNET_CONFIG } from './lib/stellar';
-import { Wifi, WifiOff, User, Store, Shield, ExternalLink } from 'lucide-react';
+import { Wifi, WifiOff, User, Store, ExternalLink } from 'lucide-react';
 import './App.css';
 
 const ClienteScreen = lazy(() => import('./screens/cliente'));
@@ -44,10 +44,19 @@ export default function App() {
       <header className="app-header">
         <div className="brand-group">
           <div className="brand-logo">
-            <Shield size={22} />
+            <img
+              src="/logo-mark.png"
+              alt="Emblema PagoAsegurao"
+              className="brand-logo-img"
+              width={42}
+              height={42}
+            />
           </div>
           <div className="brand-titles">
-            <h1 className="brand-name">PagoAsegurao</h1>
+            <h1 className="brand-name">
+              <span className="brand-pago">Pago</span>
+              <span className="brand-asegurao">Asegurao</span>
+            </h1>
             <span className="brand-tagline">Tu pago, asegurao, con o sin señal</span>
           </div>
         </div>
@@ -66,10 +75,13 @@ export default function App() {
         </div>
       </header>
 
-      {!online && <p className="offline-guidance">
-        {mode === 'comercio' ? 'Los vales se guardan y se envían al recuperar la conexión.'
-          : 'Puedes pagar sin señal con el saldo que ya apartaste.'}
-      </p>}
+      {!online && (
+        <p className="offline-guidance">
+          {mode === 'comercio'
+            ? 'Los vales se guardan y se envían al recuperar la conexión.'
+            : 'Puedes pagar sin señal con el saldo que ya apartaste.'}
+        </p>
+      )}
 
       {/* Role Navigation Tabs */}
       <nav className="role-nav" aria-label="Elegir rol">
@@ -94,13 +106,20 @@ export default function App() {
 
       {/* Main View */}
       <main className="app-main">
-        <Suspense fallback={<div className="card text-center subtext" role="status" aria-live="polite">Cargando…</div>}>
+        <Suspense
+          fallback={
+            <div className="card text-center subtext" role="status" aria-live="polite">
+              Cargando…
+            </div>
+          }
+        >
           {mode === 'cliente' ? <ClienteScreen /> : <ComercioScreen online={online} />}
         </Suspense>
       </main>
 
       {/* Footer */}
       <footer className="app-footer">
+        <img src="/logo-mark.png" alt="" className="footer-logo-mark" width={18} height={18} />
         <span>Stellar Testnet · Contrato Soroban </span>
         <a
           href={`${TESTNET_CONFIG.explorerBase}/contract/${TESTNET_CONFIG.contractId}`}

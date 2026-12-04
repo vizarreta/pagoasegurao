@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="app/public/logo.png" alt="Logo oficial de PagoAsegurao" width="220" />
+</p>
+
 # PagoAsegurao
 
-[![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet-172B4D)](deployments/testnet.json)
-[![Contrato Soroban](https://img.shields.io/badge/Contrato-Soroban-6B46C1)](contracts/pagoasegurao)
-[![PWA desplegada](https://img.shields.io/badge/PWA-Abrir_demo-0F766E)](https://pagoasegurao.vercel.app/)
+[![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet-31014B)](deployments/testnet.json)
+[![Contrato Soroban](https://img.shields.io/badge/Contrato-Soroban-00FCFF?labelColor=31014B)](contracts/pagoasegurao)
+[![PWA desplegada](https://img.shields.io/badge/PWA-Abrir_demo-FDD901?labelColor=31014B)](https://pagoasegurao.vercel.app/)
 [![Licencia MIT](https://img.shields.io/badge/Licencia-MIT-475569)](LICENSE)
 
 **Vales de pago por QR sin señal, con liquidación en Stellar al reconectar.**

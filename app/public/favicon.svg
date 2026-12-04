@@ -1,5 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0f766e"/>
-  <path d="M256 88L116 144v108c0 92 59 172 140 198 81-26 140-106 140-198V144L256 88z" fill="#ffffff" fill-opacity="0.16" stroke="#ffffff" stroke-width="24" stroke-linejoin="round"/>
-  <path d="M196 258l42 42 84-92" fill="none" stroke="#5eead4" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect width="512" height="512" rx="108" fill="#31014B"/>
+  <!-- Electric Cyan Shield (#00FCFF) -->
+  <path d="M188 104 L280 60 L424 128 V248 C424 348 358 424 264 464 C208 440 166 404 140 360"
+        fill="none" stroke="#00FCFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Vibrant Gold QR Finder Squares & Data Modules (#FDD901) -->
+  <!-- Top-left finder -->
+  <rect x="92" y="132" width="112" height="112" rx="6" fill="none" stroke="#FDD901" stroke-width="22"/>
+  <rect x="130" y="170" width="36" height="36" fill="#FDD901"/>
+  <!-- Top-right finder -->
+  <rect x="268" y="132" width="104" height="104" rx="6" fill="none" stroke="#FDD901" stroke-width="22"/>
+  <rect x="304" y="168" width="32" height="32" fill="#FDD901"/>
+  <!-- Bottom-left finder -->
+  <rect x="92" y="304" width="112" height="112" rx="6" fill="none" stroke="#FDD901" stroke-width="22"/>
+  <rect x="130" y="342" width="36" height="36" fill="#FDD901"/>
+  <!-- Center & bottom-right QR modules -->
+  <rect x="220" y="156" width="26" height="26" fill="#FDD901"/>
+  <path d="M168 264 H220 V220 H248 V290 H168 Z" fill="#FDD901"/>
+  <rect x="108" y="262" width="26" height="26" fill="#FDD901"/>
+  <path d="M236 290 H304 V318 H332 V346 H280 V320 H236 Z" fill="#FDD901"/>
+  <rect x="336" y="266" width="26" height="26" fill="#FDD901"/>
+  <path d="M228 372 H260 V350 H288 V382 H260 V404 H228 Z" fill="#FDD901"/>
 </svg>

@@ -45,7 +45,6 @@ const QRScanner = lazy(() =>
   import('../components/QRScanner').then((m) => ({ default: m.QRScanner }))
 );
 import {
-  Wallet,
   ShieldCheck,
   QrCode,
   ArrowRight,
@@ -772,9 +771,15 @@ export default function ClienteScreen() {
 
       {/* Screen 1: Select demo user (GUSTAVO / CARLOS) or create device account */}
       {!keyRecord && (
-        <div className="card">
-          <div className="card-header">
-            <Wallet className="icon-main" />
+        <div className="card welcome-hero-card">
+          <div className="card-header text-center">
+            <img
+              src="/logo.png"
+              alt="Logo oficial de PagoAsegurao"
+              className="hero-brand-logo"
+              width={140}
+              height={140}
+            />
             <h2>Elige tu cuenta de usuario</h2>
             <p>
               Selecciona <strong>GUSTAVO</strong> o <strong>CARLOS</strong> en cada celular (cuentas ya listas con Soles
@@ -1200,6 +1205,7 @@ export default function ClienteScreen() {
               <div className="scanner-content qrb-modal-card">
                 <div className="qrb-modal-header">
                   <span className="badge">
+                    <img src="/logo-mark.png" alt="" className="inline-brand-mark" width={18} height={18} />
                     <CheckCircle size={14} /> ¡Vale de {activeProfileLabel} firmado!
                   </span>
                   <button
@@ -1215,7 +1221,7 @@ export default function ClienteScreen() {
                 <ExchangeHeading turn="cliente" />
 
                 <div className="qr-wrapper">
-                  <QRCodeSVG value={generatedQRB} size={230} level="L" fgColor="#0F172A" marginSize={4} />
+                  <QRCodeSVG value={generatedQRB} size={230} level="L" fgColor="#31014B" bgColor="#FFFFFF" marginSize={4} />
                 </div>
 
                 <div className="qrb-details">

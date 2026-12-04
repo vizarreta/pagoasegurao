@@ -119,7 +119,17 @@ export default defineConfig({
     realDevApiPlugin(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'pwa-192x192.png', 'pwa-512x512.png', 'deployments/testnet.json'],
+      includeAssets: [
+        'favicon.svg',
+        'favicon-32x32.png',
+        'favicon-64x64.png',
+        'apple-touch-icon.png',
+        'logo.png',
+        'logo-mark.png',
+        'pwa-192x192.png',
+        'pwa-512x512.png',
+        'deployments/testnet.json',
+      ],
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,json}'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
@@ -128,8 +138,8 @@ export default defineConfig({
         name: 'PagoAsegurao',
         short_name: 'PagoAsegurao',
         description: 'Pagos sin internet sobre Stellar testnet con bóvedas Soroban',
-        theme_color: '#0f766e',
-        background_color: '#f8fafc',
+        theme_color: '#31014B',
+        background_color: '#31014B',
         display: 'standalone',
         start_url: '/',
         icons: [
